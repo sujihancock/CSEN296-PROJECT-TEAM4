@@ -1,0 +1,6 @@
+{
+  "paired_manifest.json": "74e803e8c5c0510db047d96264ce74ce295e3d01d0eb19ce7b3a0db1725d549e",
+  "paired_oracles.py": "9822bbcafa18a584cc59fb8ca762c6b08f0990ebb07faa58269f1509854a7ad2",
+  "paired_worker.py": "9d2766626bcf679acf812b277ea7d155509d99fcd735189960e4fc248c09d6e0",
+  "paired_runner.py": "efb89ec2ede43436df9c558d86fe1cbd1f1315d98b74c8146a046d7ebf028163"
+}
