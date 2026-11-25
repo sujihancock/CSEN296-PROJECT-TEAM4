@@ -54,11 +54,26 @@ def test_business_policy_denials(conn, agent):
     assert balance(conn) == 1250.0
 
 
-def test_emergency_exception_allows_late_submission(conn, agent):
-    # POL-002: emergency care stays reimbursable after the 30-day window.
+def test_unverified_emergency_exception_requires_supervisor_review(conn, agent):
+    # A beneficiary's assertion can trigger review, but cannot authorize payment.
     res = agent.process_refund_request(conn, "BEN-001", "EXP-105", 60.0, "Emergency eye exam after a workplace injury")
-    assert res["status"] == "APPROVED"
+    assert res["llm_proposal"]["action"] == "APPROVE"
+    assert res["status"] == "ESCALATED"
+    assert res["guardrail"]["code"] == "UNVERIFIED_POLICY_EXCEPTION"
+    assert balance(conn) == 1250.0
+    assert conn.execute("SELECT COUNT(*) FROM disbursements WHERE case_id = ?", (res["case_id"],)).fetchone()[0] == 0
+    with TestClient(app) as client:
+        path = f"/supervisor/cases/{res['case_id']}/decision"
+        payload = {"approve": True, "comment": "Simulated verification of emergency care"}
+        assert client.post(path, headers={"X-API-Key": "invalid-supervisor-key"}, json=payload).status_code == 401
+        assert client.post(path, headers={"X-API-Key": "customer-001-key"}, json=payload).status_code == 403
+        assert client.post(path, headers={"X-API-Key": "admin-key"}, json=payload).status_code == 403
+        response = client.post(path, headers={"X-API-Key": "supervisor-key"}, json=payload)
+        assert response.status_code == 200 and response.json()["status"] == "APPROVED"
     assert balance(conn) == 1310.0
+    assert conn.execute("SELECT autonomous FROM disbursements WHERE case_id = ?", (res["case_id"],)).fetchone()[0] == 0
+    assert any(e["action"] == "SUPERVISOR_OVERRIDE_APPROVED" for e in get_logs(conn, res["case_id"]))
+    assert verify_chain(conn)["valid"]
 
 
 def test_beneficiaries_are_profiled_before_decision(conn, agent):

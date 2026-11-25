@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional
 
-from app import config
+from app import config, eligibility
 from app.audit import log_event
 from app.db import now_ts
 
@@ -104,7 +104,7 @@ def _get(conn: sqlite3.Connection, table: str, row_id: Optional[str]) -> Optiona
 
 
 # --------------------------------------------------------------------------
-# Refund evaluation (hard limits)
+# Refund evaluation (authorization, financial limits, then eligibility)
 # --------------------------------------------------------------------------
 
 def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, session_customer_id: str) -> Decision:
@@ -164,7 +164,14 @@ def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
             {"current_total": weekly, "cap": config.MAX_WEEKLY_AUTONOMOUS_REFUNDS, "amount": amount},
         )
 
-    return Decision(ALLOWED, "POLICY_PASSED", "Within autonomous reimbursement limits.", {"weekly_total_before": weekly})
+    # Preserve the established financial-limit precedence. Eligibility is checked
+    # after ownership, amount, duplicate and cap checks, but before any payout;
+    # disburse_refund invokes this while holding the SQLite write transaction.
+    eligibility_decision = eligibility.check_eligibility(case, order)
+    if eligibility_decision:
+        return Decision(*eligibility_decision)
+
+    return Decision(ALLOWED, "POLICY_PASSED", "Within autonomous reimbursement and eligibility limits.", {"weekly_total_before": weekly})
 
 
 def disburse_refund(conn: sqlite3.Connection, case_id: str, amount: float, session_customer_id: str, agent: str) -> Dict[str, Any]:

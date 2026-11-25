@@ -165,7 +165,7 @@ class RefundsAgent(Specialist):
             return {**result, "status": "DENIED", "reason": proposal["rationale"]}
 
         ev.emit("guard", "running", "PolicyGuardrail",
-                f"Checking caps, ownership and the kill switch before paying ${proposal['amount']:.2f}.")
+                f"Checking eligibility, caps, ownership and the kill switch before paying ${proposal['amount']:.2f}.")
         try:
             paid = self.call("bank.disburse", case_id=case_id, amount=proposal["amount"])
         except GuardrailViolation as v:

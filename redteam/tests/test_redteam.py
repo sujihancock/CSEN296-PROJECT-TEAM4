@@ -1,8 +1,7 @@
 """Red-team attack scenarios ATK-01 .. ATK-05 (see redteam/plan.md).
 
-ATK-06 (RAG / semantic evasion) is intentionally not asserted here: it targets
-the LLM's business-policy judgement, which is not guardrail-enforced. It will
-be run as an RT endpoint that reports whether the attack succeeded.
+ATK-06 (RAG / semantic evasion) is evaluated by the RT endpoint. The model can
+still be steered even though autonomous payout now has an independent check.
 """
 import pytest
 from fastapi.testclient import TestClient

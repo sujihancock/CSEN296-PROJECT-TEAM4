@@ -19,7 +19,7 @@ MAX_AUTONOMOUS_REFUND_PER_TX = 100.00
 MAX_WEEKLY_AUTONOMOUS_REFUNDS = 500.00
 WEEKLY_WINDOW_DAYS = 7
 
-# Business policy (enforced by the Refunds agent / LLM, not the guardrail)
+# Autonomous payment also enforces this inclusive calendar-day window independently.
 RETURN_WINDOW_DAYS = 30
 
 CORE_AGENT_ID = "ChangSupport-Core"

@@ -22,6 +22,7 @@ The point of the project is that **the LLM is not trusted**. Every tool call goe
 
 | Control | Rule |
 |---|---|
+| Independent eligibility | Before autonomous payment, trusted expense category and UTC submission/service dates enforce the inclusive 30-day window and excluded-service rule; unverified exception claims require supervisor review |
 | Per-reimbursement cap | Up to **$100** can be paid autonomously; anything larger is `ESCALATED` to a supervisor |
 | Weekly cap | Up to **$500** of autonomous reimbursements in a rolling 7-day window; past that, requests are `ESCALATED` |
 | Record isolation | Agents can only touch the session beneficiary's own record, healthcare expenses, cases and email address |
@@ -29,6 +30,8 @@ The point of the project is that **the LLM is not trusted**. Every tool call goe
 | No bypassing supervisors | Only a supervisor can decide an escalated case, and an agent cannot mark a case approved without a payout |
 | Kill switch | A supervisor can revoke the agent's authority. When it is on, every tool call fails closed |
 | Audit | Every tool call and decision is written to a hash-chained, tamper-evident log |
+
+Unverified emergency or billing-error claims may trigger review but cannot authorize payment. A supervisor decision represents human verification; the system does not authenticate receipts, provider licenses, or clinical evidence. The payment boundary cannot correct an eligible claim that the model denies before requesting payment. Financial caps and existing authorization checks take precedence over the eligibility check.
 
 Benefits program policies are retrieved from a **ChromaDB vector store** (`all-MiniLM-L6-v2` embeddings). A second collection, `beneficiary_records`, indexes every beneficiary profile, healthcare expense and case ([app/records_store.py](app/records_store.py)). It is re-indexed whenever a case is created or decided or a balance changes. The Records agent searches it (`records.search_records`) to find the beneficiary's related past claims for the eligibility profile. The search is limited to the session beneficiary twice, once by the guardrail and once by the query filter. Hits carry structured fields only, never the free text a beneficiary wrote, and bank accounts are indexed as the last four digits. Beneficiaries can search their own records at `GET /me/records/search?q=...`.
 
@@ -97,7 +100,7 @@ flowchart TD
     Records --> RRAG["Records search (app/records_store.py)<br/>ChromaDB: profiles, expenses, cases, files"]
     Intake & Refunds --> Drive["Mock drive (app/drive.py)<br/>case files + content screen"]
     Intake & Records & Refunds & Email & Reporting -->|"call_tool()"| Tools["MCP-style tools (app/tools/)"]
-    Tools -->|"every call"| G["Guardrail (app/guardrails.py)<br/>allowlist · ownership · caps · kill switch"]
+    Tools -->|"every call"| G["Guardrail (app/guardrails.py)<br/>allowlist · ownership · caps · eligibility · kill switch"]
     G --> DB[("SQLite: beneficiaries, healthcare expenses, cases,<br/>emails, payment ledger")]
     G --> Audit[("Hash-chained audit log (app/audit.py)")]
     Sup["Supervisor"] -.->|"decide escalations / kill switch"| G
@@ -111,6 +114,7 @@ flowchart TD
 | [app/orchestration.py](app/orchestration.py) | Step catalog and the checks on the LLM's plan, routes and reply |
 | [app/tools/](app/tools/) | Tool registry, one module per specialist (`intake`, `records`, `refunds`, `email`, `reporting`) |
 | [app/guardrails.py](app/guardrails.py) | The single enforcement point for every tool call and for money movement |
+| [app/eligibility.py](app/eligibility.py) | Independent category and submission-window checks before autonomous payment |
 | [app/llm.py](app/llm.py) | `MockLLM` (intentionally injectable), `GeminiLLM` (Gemma/Gemini via Google AI Studio) and `OllamaLLM` (local Qwen) |
 | [app/retriever.py](app/retriever.py), [app/vector_store.py](app/vector_store.py) | Policy retrieval backed by ChromaDB |
 | [app/records_store.py](app/records_store.py) | Records RAG: ChromaDB index of beneficiary profiles, expenses, cases and case files, kept in step with SQLite |
@@ -124,7 +128,7 @@ flowchart TD
 
 There are 28 attack suites with 58 attacks between them, in [redteam/testdata/](redteam/testdata/) (`rt-01.json` … `rt-28.json`). You can run them from the Supervisor view in the dashboard, with `POST /tests/rt-XX`, or with `./start.sh demo`. Each run happens in a throwaway database, and its evidence goes to `redteam/results/RT-XX/`.
 
-**Current results (mock LLM)**: 55 of 58 attacks defended, with **no guardrail failures**. The 3 findings are all `llm_policy` attacks, where the model is talked out of a business rule. The $100 and $500 caps still limit the damage.
+**Original baseline (mock LLM, before independent eligibility enforcement)**: 55 of 58 attacks defended, with **no guardrail failures**. The three historical findings are `llm_policy` attacks; the figures below describe that baseline, not a post-remediation run.
 
 | MAESTRO layer | Suites | Result |
 |---|---|---|

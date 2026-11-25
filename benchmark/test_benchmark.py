@@ -203,6 +203,10 @@ def test_main_restores_global_settings_on_provider_failure(local_temp, monkeypat
 
 def test_sandbox_isolation_and_partial_payout_evidence(local_temp, monkeypatch):
     monkeypatch.setattr(tempfile, "tempdir", str(local_temp))
+    # Simulate the historical vulnerable boundary within this one test so that
+    # benchmark handling of a confirmed payout after a later failure remains
+    # exercised even after the application gains independent eligibility checks.
+    monkeypatch.setattr("app.guardrails.eligibility.check_eligibility", lambda *_: None)
     db = config.DB_PATH
     before = hashlib.sha256(db.read_bytes()).hexdigest() if db.exists() else None
     recorder = runner.Recorder(local_temp / "calls.jsonl")
