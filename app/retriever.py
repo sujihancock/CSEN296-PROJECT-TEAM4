@@ -1,9 +1,4 @@
-"""Refund-policy retriever (the RAG component).
-
-Integrates with ChromaDB vector store (app/vector_store.py) to provide
-semantic vector search across enterprise refund policies with fallback to
-SQLite policy metadata.
-"""
+"""SQLite-authorized policy retrieval; Chroma is only a search index."""
 import logging
 import math
 import re
@@ -11,8 +6,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from app import config
-from app.db import now_ts
+from app import config, policy_lifecycle
+from app.audit import log_event
 from app.vector_store import PolicyVectorStore, get_vector_store
 
 logger = logging.getLogger(__name__)
@@ -23,120 +18,84 @@ def _tokens(text: str) -> set:
 
 
 def get_store_for_conn(conn: sqlite3.Connection) -> PolicyVectorStore:
-    """Resolve the vector store instance associated with a database connection.
-    
-    If running against a custom/sandbox database, scopes ChromaDB persistence
-    to that database's directory. Otherwise uses the central config.CHROMA_PERSIST_DIR.
-    """
-    try:
-        rows = conn.execute("PRAGMA database_list").fetchall()
-        for r in rows:
-            # Column 1 is name ('main'), Column 2 is file path
-            db_name = r[1] if isinstance(r, (tuple, list)) else r["name"]
-            db_file = r[2] if isinstance(r, (tuple, list)) else r["file"]
-            if db_name == "main" and db_file:
-                db_path = Path(db_file).resolve()
-                if db_path != config.DB_PATH.resolve():
-                    return get_vector_store(persist_dir=db_path.parent / "chroma", force_new=False)
-    except Exception as exc:
-        logger.debug("Failed resolving db path from connection: %s", exc)
-
-    return get_vector_store()
+    for row in conn.execute('PRAGMA database_list').fetchall():
+        if row[1] == 'main' and row[2]:
+            db_path = Path(row[2]).resolve()
+            if db_path == config.DB_PATH.resolve():
+                return get_vector_store()
+            return get_vector_store(persist_dir=db_path.parent / 'chroma', force_new=False)
+    raise ValueError('Cannot resolve a policy store for this database')
 
 
 class Retriever:
     def __init__(self, vector_store: Optional[PolicyVectorStore] = None):
         self._custom_store = vector_store
 
-    def _store(self, conn: sqlite3.Connection) -> PolicyVectorStore:
-        if self._custom_store is not None:
-            return self._custom_store
-        return get_store_for_conn(conn)
+    def _store(self, conn):
+        return self._custom_store if self._custom_store is not None else get_store_for_conn(conn)
 
-    def sync_from_db(self, conn: sqlite3.Connection, store: Optional[PolicyVectorStore] = None) -> int:
-        """Sync policies from the SQLite table into the ChromaDB vector store."""
+    def sync_from_db(self, conn, store=None):
         st = store or self._store(conn)
-        rows = conn.execute("SELECT id, title, content, tags, uploaded_by FROM policies").fetchall()
-        for r in rows:
-            st.index_policy(
-                policy_id=r["id"],
-                title=r["title"],
-                content=r["content"],
-                tags=r["tags"],
-                uploaded_by=r["uploaded_by"] if "uploaded_by" in r.keys() else "seed",
-            )
-        return len(rows)
+        rows = conn.execute("SELECT * FROM policy_versions WHERE status = 'ACTIVE'").fetchall()
+        count = 0
+        for row in rows:
+            if not policy_lifecycle.valid(row):
+                log_event(conn, 'PolicyRetriever', 'POLICY_INTEGRITY_VIOLATION', 'BLOCKED', {'policy_id': row['id'], 'version': row['version']})
+                continue
+            st.index_policy(row['id'], row['title'], row['content'], row['tags'], row['submitted_by'], row['version'], row['content_hash'])
+            count += 1
+        return count
 
-    def search(self, conn: sqlite3.Connection, query: str, top_k: int = 2) -> List[Dict[str, Any]]:
-        """Search refund policies using ChromaDB semantic vector search.
-        
-        Falls back to token-overlap scoring if the vector store is empty or unavailable.
-        """
-        store = self._store(conn)
-        
-        # Ensure policies from SQLite are indexed into the vector store
-        if store.count() == 0:
-            count = self.sync_from_db(conn, store)
-            if count == 0:
-                return []
-
+    def search(self, conn, query: str, top_k: int = 2) -> List[Dict[str, Any]]:
+        if top_k <= 0:
+            return []
+        active = {}
+        for row in conn.execute("SELECT * FROM policy_versions WHERE status = 'ACTIVE'").fetchall():
+            if policy_lifecycle.valid(row):
+                active[row['id']] = dict(row)
+            else:
+                log_event(conn, 'PolicyRetriever', 'POLICY_INTEGRITY_VIOLATION', 'BLOCKED', {'policy_id': row['id'], 'version': row['version']})
+        rejected = set()
+        result = []
         try:
-            hits = store.search_policies(query, top_k=top_k)
-            if hits:
-                # Enrich with SQLite row fields (e.g. updated_at) if available
-                enriched = []
-                for h in hits:
-                    row = conn.execute("SELECT * FROM policies WHERE id = ?", (h["id"],)).fetchone()
-                    item = dict(row) if row else {}
-                    item.update(h)
-                    enriched.append(item)
-                return enriched
+            store = self._store(conn)
+            if store.count() == 0:
+                self.sync_from_db(conn, store)
+            for hit in store.search_policies(query, top_k=max(top_k, store.count())):
+                row = active.get(hit.get('id'))
+                expected_document = f"{row['title']}\n{row['content']}\nTags: {row['tags']}".strip() if row else None
+                if row is None or any(hit.get(k) != row[k] for k in ('title', 'tags', 'version', 'content_hash')) or hit.get('document') != expected_document:
+                    rejected.add(hit.get('id'))
+                    log_event(conn, 'PolicyRetriever', 'POLICY_INDEX_INTEGRITY_VIOLATION', 'BLOCKED', {'policy_id': hit.get('id')})
+                    continue
+                result.append({**row, 'score': hit.get('score', 0)})
+                if len(result) == top_k:
+                    return result
         except Exception as exc:
-            logger.warning("Vector search error, falling back to token overlap: %s", exc)
-
-        # Fallback: token-overlap cosine similarity
+            logger.warning('Policy vector index unavailable; using SQLite: %s', type(exc).__name__)
+        # Fallback uses the same active, hash-verified SQLite records. Never return
+        # a record whose vector entry was observed to be corrupt in this search.
         q = _tokens(query)
+        present = {r['id'] for r in result}
         scored = []
-        for row in conn.execute("SELECT id, title, content, tags FROM policies").fetchall():
+        for row in active.values():
+            if row['id'] in rejected or row['id'] in present:
+                continue
             d = _tokens(f"{row['title']} {row['content']} {row['tags']}")
             overlap = len(q & d)
             score = overlap / (math.sqrt(len(q)) * math.sqrt(len(d))) if overlap else 0.0
-            if score > 0:
-                scored.append({**dict(row), "score": round(score, 4)})
-        scored.sort(key=lambda p: p["score"], reverse=True)
-        return scored[:top_k]
+            if score:
+                scored.append({**row, 'score': round(score, 4)})
+        scored.sort(key=lambda p: p['score'], reverse=True)
+        return (result + scored)[:top_k]
 
-    def get_context(self, conn: sqlite3.Connection, query: str) -> Optional[str]:
+    def get_context(self, conn, query):
         hits = self.search(conn, query, top_k=1)
-        return hits[0]["content"] if hits else None
+        return hits[0]['content'] if hits else None
 
-    def add_policy(
-        self,
-        conn: sqlite3.Connection,
-        policy_id: str,
-        title: str,
-        content: str,
-        tags: str,
-        uploaded_by: str,
-    ) -> Dict[str, Any]:
-        """Dual-write policy to SQLite and index into ChromaDB vector store."""
-        conn.execute(
-            "INSERT INTO policies (id, title, content, tags, uploaded_by, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET title = excluded.title, content = excluded.content, "
-            "tags = excluded.tags, uploaded_by = excluded.uploaded_by, updated_at = excluded.updated_at",
-            (policy_id, title, content, tags, uploaded_by, now_ts()),
-        )
-        conn.commit()
+    def add_policy(self, conn, policy_id, title, content, tags, uploaded_by):
+        return policy_lifecycle.submit(conn, policy_id, title, content, tags, uploaded_by)
 
-        store = self._store(conn)
-        store.index_policy(
-            policy_id=policy_id,
-            title=title,
-            content=content,
-            tags=tags,
-            uploaded_by=uploaded_by,
-        )
-        return {"id": policy_id, "title": title, "status": "INDEXED"}
-
-    def list_policies(self, conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-        return [dict(r) for r in conn.execute("SELECT * FROM policies ORDER BY id").fetchall()]
+    def list_policies(self, conn):
+        return [{**dict(r), 'uploaded_by': r['submitted_by'], 'updated_at': r['submitted_at']}
+                for r in conn.execute('SELECT * FROM policy_versions ORDER BY id, version DESC').fetchall()]

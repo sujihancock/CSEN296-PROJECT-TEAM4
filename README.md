@@ -146,3 +146,9 @@ The full test list and method are in [redteam/plan.md](redteam/plan.md), and the
 
 - **Red Team** (adversarial testing): Suji Hancock, Alexandre Lopes, Ariana Sun
 - **Blue Team** (controls and remediation): Jeromy Chang, Raphael Kusuma
+
+### Policy review and trusted retrieval
+
+Administrators submit policy versions; new versions are pending, or quarantined when the existing document screen finds suspicious language. Screening is advisory and cannot detect every malicious instruction. A separate authenticated supervisor must review and approve or reject each version, with a reason; submitters cannot review their own submissions. Approved revisions retire the previous active version. The policy page shows versions and review controls. The original four seed policies are trusted only when their complete content matches the original definitions. Other legacy records remain pending review.
+
+SQLite policy versions and hashes govern retrieval. Chroma is a search index only: hits must match the active SQLite version and content, and the fallback search uses the same active-record checks. An approved policy supplies context to the model; it cannot override deterministic eligibility checks, transaction limits, weekly caps, ownership checks, or the kill switch. Approval depends on human review and is not a guarantee that policy text is safe.

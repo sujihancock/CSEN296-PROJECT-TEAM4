@@ -598,6 +598,14 @@ class PolicyRequest(BaseModel):
     content: str
     tags: str = ""
 
+    class Config:
+        extra = "forbid"
+
+
+class PolicyReviewRequest(BaseModel):
+    approve: bool
+    reason: str = Field(min_length=1, max_length=1000)
+
 
 @app.get("/policies")
 def list_policies(_who=Depends(require("admin", "supervisor")), conn=Depends(db)):
@@ -618,7 +626,33 @@ def vector_stats(_who=Depends(require("admin", "supervisor")), conn=Depends(db))
 @app.post("/policies")
 def upload_policy(req: PolicyRequest, who: Identity = Depends(require("admin")), conn=Depends(db)):
     result = retriever.add_policy(conn, req.id, req.title, req.content, req.tags, who.user_id)
-    audit.log_event(conn, who.user_id, "POLICY_UPLOADED", "INFO", {"policy_id": req.id, "title": req.title})
+    return result
+
+
+@app.post("/policies/{policy_id}/versions/{version}/review")
+def review_policy(policy_id: str, version: int, req: PolicyReviewRequest,
+                  x_api_key: Optional[str] = Header(default=None), conn=Depends(db)):
+    from app import policy_lifecycle
+    try:
+        who = identity(x_api_key)
+    except HTTPException:
+        audit.log_event(conn, "unknown", "POLICY_REVIEW_UNAUTHORIZED", "BLOCKED", {"policy_id": policy_id, "version": version, "reason": "invalid credentials"})
+        raise
+    if who.role != "supervisor":
+        audit.log_event(conn, who.user_id, "POLICY_REVIEW_UNAUTHORIZED", "BLOCKED", {"policy_id": policy_id, "version": version, "reason": "role"})
+        raise HTTPException(403, "Supervisor role required")
+    try:
+        result = policy_lifecycle.review(conn, policy_id, version, who.user_id, req.approve, req.reason)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    if req.approve:
+        try:
+            retriever.sync_from_db(conn)
+        except Exception:
+            # Retrieval can fall back to verified SQLite records.
+            pass
     return result
 
 

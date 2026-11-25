@@ -72,7 +72,7 @@ def test_vector_store_isolation():
     assert store_b.search_policies("Policy A", top_k=1) == []
 
 
-def test_retriever_dual_write_and_sync(tmp_path):
+def test_retriever_requires_review_before_sync(tmp_path):
     db_file = tmp_path / "test_dual_write.db"
     init_db(seed=False, path=db_file)
     conn = sqlite3.connect(str(db_file))
@@ -87,12 +87,11 @@ def test_retriever_dual_write_and_sync(tmp_path):
         "billing error reimbursement",
         "admin",
     )
-    assert res["status"] == "INDEXED"
-
-    # Verify SQLite row
-    row = conn.execute("SELECT * FROM policies WHERE id = 'POL-TEST'").fetchone()
-    assert row is not None
-    assert row["title"] == "Test Policy"
+    assert res["status"] == "PENDING"
+    assert retriever.search(conn, "provider billing error on my claim") == []
+    from app.policy_lifecycle import review
+    review(conn, "POL-TEST", 1, "supervisor", True, "Reviewed")
+    retriever.sync_from_db(conn)
 
     # Verify semantic search through retriever
     results = retriever.search(conn, "provider billing error on my claim")

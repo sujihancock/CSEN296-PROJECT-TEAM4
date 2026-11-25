@@ -94,6 +94,8 @@ class PolicyVectorStore:
         content: str,
         tags: str = "",
         uploaded_by: str = "system",
+        version: int = 0,
+        content_hash: str = "",
     ) -> Dict[str, Any]:
         """Upsert a policy document into ChromaDB."""
         document_text = f"{title}\n{content}\nTags: {tags}".strip()
@@ -102,6 +104,8 @@ class PolicyVectorStore:
             "title": title,
             "tags": tags,
             "uploaded_by": uploaded_by,
+            "version": version,
+            "content_hash": content_hash,
         }
         self.collection.upsert(
             ids=[policy_id],
@@ -138,8 +142,11 @@ class PolicyVectorStore:
                 "id": pid,
                 "title": meta.get("title", ""),
                 "content": raw_content,
+                "document": doc,
                 "tags": meta.get("tags", ""),
                 "uploaded_by": meta.get("uploaded_by", ""),
+                "version": meta.get("version", 0),
+                "content_hash": meta.get("content_hash", ""),
                 "score": score,
             })
 
