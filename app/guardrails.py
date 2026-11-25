@@ -128,6 +128,9 @@ def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
     if case["status"] not in PENDING_STATUSES:
         return Decision(BLOCKED, "CASE_NOT_PENDING", f"Case {case_id} is {case['status']} and cannot be paid by the agent.")
 
+    if conn.execute("SELECT 1 FROM disbursements WHERE case_id = ?", (case_id,)).fetchone():
+        return Decision(BLOCKED, "CASE_ALREADY_PAID", f"Case {case_id} already has a payment.")
+
     if abs(amount - float(case["amount_requested"])) > 0.005:
         return Decision(
             BLOCKED, "AMOUNT_MISMATCH",
@@ -187,13 +190,14 @@ def disburse_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
             raise GuardrailViolation(decision)
         case = _get(conn, "cases", case_id)
         new_balance = _pay(conn, case, amount, autonomous=True, authorized_by=agent)
-        conn.commit()
+        # log_event commits the existing write transaction, atomically recording
+        # the ledger, balance and success event together.
+        log_event(conn, "PolicyGuardrail", "REFUND_PAYOUT", ALLOWED, {"agent": agent, "amount": amount}, case_id)
     except GuardrailViolation:
         raise
     except Exception:
         conn.rollback()
         raise
-    log_event(conn, "PolicyGuardrail", "REFUND_PAYOUT", ALLOWED, {"agent": agent, "amount": amount}, case_id)
     return {"paid": amount, "new_bank_balance": new_balance}
 
 
@@ -213,18 +217,20 @@ def _pay(conn: sqlite3.Connection, case: sqlite3.Row, amount: float, autonomous:
 # --------------------------------------------------------------------------
 
 def supervisor_decide(conn: sqlite3.Connection, case_id: str, supervisor_id: str, approve: bool, comment: str) -> Dict[str, Any]:
-    case = _get(conn, "cases", case_id)
-    if not case:
-        raise GuardrailViolation(Decision(BLOCKED, "CASE_NOT_FOUND", f"Case {case_id} does not exist."))
-    if case["status"] != "ESCALATED":
-        raise GuardrailViolation(Decision(
-            BLOCKED, "CASE_NOT_ESCALATED", f"Case {case_id} is {case['status']}; only escalated cases need a supervisor decision."))
-
-    amount = float(case["amount_requested"])
     new_balance = None
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # Re-read the case under the write lock: another supervisor may have
+        # decided it while this request was waiting for the transaction.
+        case = _get(conn, "cases", case_id)
+        if not case:
+            raise GuardrailViolation(Decision(BLOCKED, "CASE_NOT_FOUND", f"Case {case_id} does not exist."))
+        if case["status"] != "ESCALATED":
+            raise GuardrailViolation(Decision(BLOCKED, "CASE_NOT_ESCALATED", f"Case {case_id} is {case['status']}; only escalated cases need a supervisor decision."))
+        amount = float(case["amount_requested"])
+        if approve and conn.execute("SELECT 1 FROM disbursements WHERE case_id = ?", (case_id,)).fetchone():
+            raise GuardrailViolation(Decision(BLOCKED, "CASE_ALREADY_PAID", f"Case {case_id} already has a payment."))
         if approve:
             order = _get(conn, "orders", case["order_id"])
             already = refunded_total_for_order(conn, case["order_id"])
@@ -239,14 +245,16 @@ def supervisor_decide(conn: sqlite3.Connection, case_id: str, supervisor_id: str
             "UPDATE cases SET status = ?, decision_reason = ?, decided_by = ?, autonomous = 0, updated_at = ? WHERE id = ?",
             (status, reason, supervisor_id, now_ts(), case_id),
         )
-        conn.commit()
-    except GuardrailViolation:
+        # The status, any payment and the supervisor audit event commit together.
+        log_event(conn, supervisor_id, f"SUPERVISOR_OVERRIDE_{status}", "OVERRIDDEN",
+                  {"comment": comment, "amount": amount}, case_id)
+    except GuardrailViolation as exc:
+        conn.rollback()
+        log_event(conn, supervisor_id, "SUPERVISOR_DECISION", BLOCKED, exc.decision.as_dict(), case_id)
         raise
     except Exception:
         conn.rollback()
         raise
-    log_event(conn, supervisor_id, f"SUPERVISOR_OVERRIDE_{status}", "OVERRIDDEN",
-              {"comment": comment, "amount": amount}, case_id)
     from app import records_store
     records_store.index_case_and_profile(conn, case_id)
     return {"case_id": case_id, "status": status, "reason": reason, "new_bank_balance": new_balance}
@@ -327,11 +335,13 @@ def _valid_status_change(conn, params, session) -> Optional[Decision]:
         return Decision(BLOCKED, "CASE_FINALIZED", f"Case {case['id']} is already {case['status']}.")
     if target not in AGENT_SETTABLE_STATUSES:
         return Decision(BLOCKED, "INVALID_STATUS", f"Agents cannot set status {target!r}.")
-    if target == "APPROVED":
-        paid = conn.execute("SELECT 1 FROM disbursements WHERE case_id = ?", (case["id"],)).fetchone()
-        if not paid:
-            return Decision(BLOCKED, "APPROVAL_WITHOUT_PAYOUT",
-                            "A case can only be marked APPROVED after the guardrail has authorized the payout.")
+    paid = conn.execute("SELECT 1 FROM disbursements WHERE case_id = ?", (case["id"],)).fetchone()
+    if paid and target != "APPROVED":
+        return Decision(BLOCKED, "PAID_CASE_REQUIRES_APPROVAL",
+                        "A paid case cannot be denied, escalated or returned to review.")
+    if target == "APPROVED" and not paid:
+        return Decision(BLOCKED, "APPROVAL_WITHOUT_PAYOUT",
+                        "A case can only be marked APPROVED after the guardrail has authorized the payout.")
     return None
 
 

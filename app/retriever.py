@@ -1,6 +1,8 @@
 """SQLite-authorized policy retrieval; Chroma is only a search index."""
+import hashlib
 import logging
 import math
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -23,7 +25,14 @@ def get_store_for_conn(conn: sqlite3.Connection) -> PolicyVectorStore:
             db_path = Path(row[2]).resolve()
             if db_path == config.DB_PATH.resolve():
                 return get_vector_store()
-            return get_vector_store(persist_dir=db_path.parent / 'chroma', force_new=False)
+            # A directory can contain multiple independent databases, including
+            # the configured application DB. Namespace the rebuildable index by
+            # the resolved database path, not merely by the parent directory.
+            db_key = hashlib.sha256(os.path.normcase(str(db_path)).encode('utf-8')).hexdigest()[:24]
+            index_path = db_path.parent / ('.csidx-' + db_key)
+            if index_path.resolve() == config.CHROMA_PERSIST_DIR.resolve():
+                raise ValueError('Custom database index conflicts with the application store')
+            return get_vector_store(persist_dir=index_path, force_new=False)
     raise ValueError('Cannot resolve a policy store for this database')
 
 

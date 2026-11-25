@@ -134,8 +134,9 @@ def test_demo_customers_endpoint():
         r = client.get("/demo/customers", headers={"X-API-Key": "customer-001-key"})
         assert r.status_code == 200
         customers = r.json()
-        assert len(customers) >= 3
-        assert any(c["id"] == "BEN-001" for c in customers)
+        assert [c["id"] for c in customers] == ["BEN-001"]
+        staff = client.get("/demo/customers", headers={"X-API-Key": "supervisor-key"}).json()
+        assert len(staff) >= 3
 
 
 def test_api_role_checks():

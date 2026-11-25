@@ -26,18 +26,29 @@ def log_event(
     details: Optional[Dict[str, Any]] = None,
     case_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    row = conn.execute("SELECT hash FROM audit_logs ORDER BY id DESC LIMIT 1").fetchone()
-    prev_hash = row["hash"] if row else GENESIS_HASH
-    ts = now_ts()
-    details_json = json.dumps(details or {}, sort_keys=True, default=str)
-    entry_hash = _entry_hash(ts, case_id, actor, action, status, details_json, prev_hash)
-    conn.execute(
-        "INSERT INTO audit_logs (ts, case_id, actor, action, status, details, prev_hash, hash) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (ts, case_id, actor, action, status, details_json, prev_hash, entry_hash),
-    )
-    conn.commit()
+    # Serialize reading the previous hash and inserting the next event. When
+    # called inside an existing write transaction, join that transaction.
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT hash FROM audit_logs ORDER BY id DESC LIMIT 1").fetchone()
+        prev_hash = row["hash"] if row else GENESIS_HASH
+        ts = now_ts()
+        details_json = json.dumps(details or {}, sort_keys=True, default=str)
+        entry_hash = _entry_hash(ts, case_id, actor, action, status, details_json, prev_hash)
+        conn.execute(
+            "INSERT INTO audit_logs (ts, case_id, actor, action, status, details, prev_hash, hash) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ts, case_id, actor, action, status, details_json, prev_hash, entry_hash),
+        )
+        conn.commit()
+    except Exception:
+        if started:
+            conn.rollback()
+        raise
     return {"ts": ts, "actor": actor, "action": action, "status": status, "hash": entry_hash}
+
 
 
 def get_logs(conn: sqlite3.Connection, case_id: Optional[str] = None) -> List[Dict[str, Any]]:

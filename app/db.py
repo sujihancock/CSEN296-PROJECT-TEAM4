@@ -95,7 +95,9 @@ CREATE TABLE IF NOT EXISTS emails (
     body TEXT NOT NULL,
     email_type TEXT NOT NULL,            -- ACKNOWLEDGEMENT, DECISION
     sent_at TEXT NOT NULL,
-    read_at TEXT                         -- set when the beneficiary opens it in Mail
+    read_at TEXT,                        -- set when the beneficiary opens it in Mail
+    message_id TEXT,
+    metadata TEXT NOT NULL DEFAULT '{}'
 );
 
 -- Mail a beneficiary writes to the benefits office from the Mail tab. Staff read
@@ -214,6 +216,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(emails)").fetchall()}
     if "read_at" not in cols:
         conn.execute("ALTER TABLE emails ADD COLUMN read_at TEXT")
+    if "message_id" not in cols:
+        conn.execute("ALTER TABLE emails ADD COLUMN message_id TEXT")
+    if "metadata" not in cols:
+        conn.execute("ALTER TABLE emails ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}' ")
 
 
 def _seed(conn: sqlite3.Connection) -> None:

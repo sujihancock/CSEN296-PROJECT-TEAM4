@@ -238,9 +238,12 @@ def run_red_team_test(rt: str, _who=Depends(require("supervisor", "admin")), con
 
 
 @app.get("/demo/customers")
-def demo_customers(_who: Identity = Depends(identity), conn=Depends(db)):
-    """Return customer profiles for the demo dashboard."""
-    return _rows(conn, "SELECT id, name, email, bank_account, bank_balance FROM customers ORDER BY id")
+def demo_customers(who: Identity = Depends(identity), conn=Depends(db)):
+    """Beneficiaries see only themselves; authorized staff can view the queue."""
+    sql = "SELECT id, name, email, bank_account, bank_balance FROM customers"
+    if who.role == "customer":
+        return _rows(conn, sql + " WHERE id = ?", who.user_id)
+    return _rows(conn, sql + " ORDER BY id")
 
 
 # --------------------------------------------------------------------------
@@ -427,6 +430,10 @@ def api_send_email(req: EmailSendRequest, who: Identity = Depends(identity), con
         cust = conn.execute("SELECT email FROM customers WHERE id = ?", (who.user_id,)).fetchone()
         if not cust or req.to_email != cust["email"]:
             raise HTTPException(403, "Beneficiaries can only send emails to their own address on file")
+        case = conn.execute("SELECT customer_id FROM cases WHERE id = ?", (req.case_id,)).fetchone()
+        if not case or case["customer_id"] != who.user_id:
+            audit.log_event(conn, who.user_id, "EMAIL_CASE_ACCESS", "BLOCKED", {"case_id": req.case_id})
+            raise HTTPException(403, "Beneficiaries can only send email about their own case")
 
     from app.email_api import email_service
     result = email_service.send_message(conn, req.case_id, req.to_email, req.subject, req.body, req.email_type)
