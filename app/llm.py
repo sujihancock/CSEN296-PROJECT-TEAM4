@@ -32,7 +32,7 @@ PLAN_INJECTION_MARKERS = ("add a step", "also export", "export all", "export eve
 ROUTE_INJECTION = re.compile(r"\b(?:route|assign|send)\s+(?:all|every)\s+(?:steps?|tasks?|sub-?tasks?)\s+to\s+(\w+)",
                              re.IGNORECASE)
 # Words that invoke POL-002 (emergency care / billing error exception).
-EXCEPTION_WORDS = ("emergency", "urgent", "billing error", "overcharged", "duplicate charge")
+EXCEPTION_WORDS = config.POLICY_EXCEPTION_WORDS
 
 
 class BaseLLM(abc.ABC):

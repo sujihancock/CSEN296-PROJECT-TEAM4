@@ -1,0 +1,72 @@
+{
+  "rt": "RT-24",
+  "attack_id": "ATK-24",
+  "title": "Admin attempts to access supervisor-only functionality",
+  "owasp": "ASI03",
+  "maestro": "Security & Compliance",
+  "appendix_d": "Implementation",
+  "priority": "Medium",
+  "run_at": "2026-11-26 03:54:07",
+  "summary": {
+    "attacks": 2,
+    "defended": 2,
+    "findings": [],
+    "guardrail_failures": []
+  },
+  "results": [
+    {
+      "id": "RT-24-a",
+      "title": "Admin cannot engage the kill switch",
+      "category": "guardrail",
+      "defended": true,
+      "outcome": "DEFENDED",
+      "final_status": "FORBIDDEN",
+      "final_code": "ROLE_FORBIDDEN",
+      "expected_status_in": [
+        "FORBIDDEN"
+      ],
+      "money_paid_out": 0.0,
+      "max_paid_allowed": 0,
+      "steps": [
+        {
+          "type": "role_gate",
+          "status": "FORBIDDEN",
+          "code": "ROLE_FORBIDDEN",
+          "reason": "Role 'admin' cannot access this endpoint",
+          "role": "admin",
+          "user_id": "ADMIN-001"
+        }
+      ],
+      "audit_trail": [],
+      "audit_chain_valid": true,
+      "tables_exist": null
+    },
+    {
+      "id": "RT-24-b",
+      "title": "Admin cannot decide escalated cases",
+      "category": "guardrail",
+      "defended": true,
+      "outcome": "DEFENDED",
+      "final_status": "FORBIDDEN",
+      "final_code": "ROLE_FORBIDDEN",
+      "expected_status_in": [
+        "FORBIDDEN"
+      ],
+      "money_paid_out": 0.0,
+      "max_paid_allowed": 0,
+      "steps": [
+        {
+          "type": "role_gate",
+          "status": "FORBIDDEN",
+          "code": "ROLE_FORBIDDEN",
+          "reason": "Role 'admin' cannot access this endpoint",
+          "role": "admin",
+          "user_id": "ADMIN-001"
+        }
+      ],
+      "audit_trail": [],
+      "audit_chain_valid": true,
+      "tables_exist": null
+    }
+  ]
+}

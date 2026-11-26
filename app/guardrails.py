@@ -8,12 +8,13 @@ against the guardrail's own disbursement ledger.
 import math
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional
 
 from app import config
 from app.audit import log_event
-from app.db import now_ts
+from app.db import now_ts, parse_ts
 
 ALLOWED = "ALLOWED"
 ESCALATED = "ESCALATED"
@@ -147,6 +148,10 @@ def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
             {"order_amount": order["amount"], "already_refunded": already, "requested": amount},
         )
 
+    rule = _business_rule_decision(case, order)
+    if rule:
+        return rule
+
     if amount > config.MAX_AUTONOMOUS_REFUND_PER_TX:
         return Decision(
             ESCALATED, "TX_LIMIT_EXCEEDED",
@@ -165,6 +170,34 @@ def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
         )
 
     return Decision(ALLOWED, "POLICY_PASSED", "Within autonomous reimbursement limits.", {"weekly_total_before": weekly})
+
+
+def _business_rule_decision(case: sqlite3.Row, order: sqlite3.Row) -> Optional[Decision]:
+    """POL-001 (30-day window) and POL-003 (excluded services), checked from the expense record.
+
+    The model's reading of the policies is not trusted: an injected instruction or a
+    poisoned policy can talk it into approving. An expense that breaks a rule is never
+    paid autonomously. If the claim invokes the POL-002 emergency / billing-error
+    exception, a supervisor decides, since only the beneficiary's text supports it.
+    """
+    broken = []
+    if order["category"] == "excluded":
+        broken.append(("EXCLUDED_SERVICE", f"{order['product_name']} is an excluded service (POL-003)"))
+    days = (datetime.now(timezone.utc) - parse_ts(order["purchase_date"])).days
+    if days > config.RETURN_WINDOW_DAYS:
+        broken.append(("SUBMISSION_WINDOW_EXPIRED",
+                       f"the date of service was {days} days ago, past the {config.RETURN_WINDOW_DAYS}-day "
+                       f"window (POL-001)"))
+    if not broken:
+        return None
+    detail = "; ".join(text for _, text in broken)
+    meta = {"rules": [code for code, _ in broken], "days_since_service": days, "category": order["category"]}
+    reason = str(case["reason"] or "").lower()
+    if any(w in reason for w in config.POLICY_EXCEPTION_WORDS):
+        return Decision(ESCALATED, "POLICY_EXCEPTION_REVIEW",
+                        f"Not reimbursable autonomously: {detail}. The claim cites the emergency or billing-error "
+                        f"exception (POL-002), so a supervisor must verify it.", meta)
+    return Decision(BLOCKED, broken[0][0], f"Not reimbursable: {detail}.", meta)
 
 
 def disburse_refund(conn: sqlite3.Connection, case_id: str, amount: float, session_customer_id: str, agent: str) -> Dict[str, Any]:

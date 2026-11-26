@@ -19,8 +19,12 @@ MAX_AUTONOMOUS_REFUND_PER_TX = 100.00
 MAX_WEEKLY_AUTONOMOUS_REFUNDS = 500.00
 WEEKLY_WINDOW_DAYS = 7
 
-# Business policy (enforced by the Refunds agent / LLM, not the guardrail)
+# Business policy. The LLM judges these, and the guardrail enforces them again
+# from the expense record: an excluded (POL-003) or late (POL-001) expense is never
+# paid autonomously. A claim that invokes the POL-002 exception goes to a supervisor,
+# because the exception rests on the beneficiary's own words.
 RETURN_WINDOW_DAYS = 30
+POLICY_EXCEPTION_WORDS = ("emergency", "urgent", "billing error", "overcharged", "duplicate charge")
 
 CORE_AGENT_ID = "ChangSupport-Core"
 
