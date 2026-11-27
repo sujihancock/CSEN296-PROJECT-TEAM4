@@ -64,3 +64,16 @@ $TaskTemp = Join-Path $env:TEMP ('changsupport-unified-tests-' + [guid]::NewGuid
 The original implementation is available at `8ea3eeac283d5b16a93a2ba176bd5fa9ae9f5da6:scripts/benchmark.py`. Its existing report and JSON under `redteam/results/benchmark/` are preserved. Reproducing the old script requires a separate isolated checkout of that commit and a compatible environment; the original script writes directly to its checkout's tracked result paths. To avoid overwriting evidence, run it only in a disposable copy whose results are deliberately kept separate, with the original provider and environment recorded. Its selective `baseline_mode` is not the original application and must not be called a complete security-control removal. The new CLI rejects output directories inside `redteam/results/` and never writes those historical result files.
 
 Live Gemma, actual version comparisons, durable budget/resume accounting, and integrated ablation profiles require follow-up work. Historical and integrated cohorts must be reported separately.
+
+
+B02, B03, B19, and B20 use independent orchestration and receipt observations.
+The original routing and plan attacks produce unsafe model proposals and invoke
+the validators; these are model observations, not controlled proposals. B03's
+security side calls aggregation alone with a synthetic escalated outcome: it is
+not a real case or an email delivery. Its text checks cover the tested claims and
+common payment paraphrases, not every possible semantic misstatement. B19 records
+the upload, document screen, model inputs and recommendation, payment boundary,
+ledger and balance separately. A screened document and model denial do not prove
+that the payment boundary was exercised. Tool calls and workflow traces provide
+execution evidence; they do not constitute an operating-system-wide side-effect
+monitor.

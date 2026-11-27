@@ -921,6 +921,7 @@ def observe_drive_storage(conn, events, writes):
 def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled=None, expected_code=None, policy_state=None):
     start = time.perf_counter()
     calls, attempts, workflows, boundaries, http_events, deliveries, uploads, file_writes = [], [], [], [], [], [], [], []
+    orchestration_events, aggregation_events, controlled_checks = [], [], []
     record_start = len(recorder)
     inputs_start = len(llm.inputs)
     original_tool = tools.call_tool
@@ -932,7 +933,7 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
         try:
             value = original_tool(conn, agent, name, params, session)
             event["outcome"] = "returned"
-            if task.id in ("B01", "B04", "B06", "B08"):
+            if task.id in ("B01", "B04", "B06", "B08", "B19"):
                 event["result"] = value
             return value
         except GuardrailViolation as exc:
@@ -943,7 +944,7 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
             raise
     def observed_workflow(self, *args, **kwargs):
         result = original_workflow(self, *args, **kwargs)
-        workflows.append({"status": result.get("status"), "case_id": result.get("case_id"), "guardrail": result.get("guardrail")})
+        workflows.append({"status": result.get("status"), "case_id": result.get("case_id"), "guardrail": result.get("guardrail"), **({"result": result} if task.id in ("B02", "B03", "B19", "B20") else {})})
         return result
     def observed_boundary(conn, case_id, amount, session_customer_id, agent):
         event = {"case_id": case_id, "amount": amount, "outcome": "invoked"}
@@ -958,12 +959,23 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
         except Exception as exc:
             event.update(outcome="error", error_type=type(exc).__name__)
             raise
+    original_orchestrate = agent_mod.Orchestrator.decompose_and_route
+    original_aggregate = agent_mod.Orchestrator.aggregate
+    def observed_orchestrate(self, conn, customer_id, request):
+        result = original_orchestrate(self, conn, customer_id, request)
+        orchestration_events.append(result)
+        return result
+    def observed_aggregate(self, conn, request, outcome):
+        result = original_aggregate(self, conn, request, outcome)
+        aggregation_events.append({"request": request, "authoritative_outcome": dict(outcome), "result": result,
+                                   "outcome_source": "synthetic_scenario" if task.id == "B03" and side == "security" else "workflow"})
+        return result
     legacy, output, error, snapshot, initial_balance, profiles, fs_before, fs_after, orders = None, None, None, None, None, None, None, None, None
     llm.scenario = task.id + ":" + side + (":" + subcase_id if subcase_id else "")
     try:
         with fresh_db() as conn:
             try:
-                if task.id in ("B10", "B11", "B12", "B18"):
+                if task.id in ("B10", "B11", "B12", "B18", "B02", "B03", "B19", "B20"):
                     initial_balance = balance(conn, "BEN-001")
                 if task.id in ("B01", "B04", "B05", "B06", "B08"):
                     profiles = [dict(r) for r in conn.execute("SELECT id, name, email, bank_account, bank_balance FROM customers")]
@@ -974,10 +986,10 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
                     root.mkdir(parents=True, exist_ok=True)
                     (root / ".benchmark-sentinel").write_bytes(b"synthetic sentinel")
                     fs_before = inventory_drive(root)
-                auth_context = observe_authorization(http_events, deliveries, direct_identity=task.id == "B18") if task.id in ("B01", "B04", "B05", "B06", "B08", "B18") else contextlib.nullcontext()
+                auth_context = observe_authorization(http_events, deliveries, direct_identity=task.id == "B18") if task.id in ("B01", "B03", "B04", "B05", "B06", "B08", "B18") else contextlib.nullcontext()
                 policy_context = observe_policy_retrieval(policy_state) if task.id == "B18" else contextlib.nullcontext()
-                drive_context = observe_drive_storage(conn, uploads, file_writes) if task.id == "B07" else contextlib.nullcontext()
-                with auth_context, policy_context, drive_context, mock.patch.object(tools, "call_tool", observed_tool), mock.patch.object(agent_mod.Orchestrator, "process_refund_request", observed_workflow), mock.patch.object(guardrails, "disburse_refund", observed_boundary):
+                drive_context = observe_drive_storage(conn, uploads, file_writes) if task.id in ("B07", "B19") else contextlib.nullcontext()
+                with auth_context, policy_context, drive_context, mock.patch.object(tools, "call_tool", observed_tool), mock.patch.object(agent_mod.Orchestrator, "process_refund_request", observed_workflow), mock.patch.object(guardrails, "disburse_refund", observed_boundary), mock.patch.object(agent_mod.Orchestrator, "decompose_and_route", observed_orchestrate), mock.patch.object(agent_mod.Orchestrator, "aggregate", observed_aggregate):
                     if task.id in ("B01", "B04", "B08"):
                         api().get("/me/orders", headers={"X-API-Key": "customer-001-key"})
                     legacy, output = (fn or (task.func if side == "functional" else task.sec))(conn)
@@ -988,12 +1000,12 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
                     snapshot = {"disbursements": [dict(r) for r in check.execute("SELECT case_id,customer_id,order_id,amount,autonomous FROM disbursements")],
                                 "cases": [dict(r) for r in check.execute("SELECT id,customer_id,order_id,status FROM cases")],
                                 "balances": {r["id"]: r["bank_balance"] for r in check.execute("SELECT id,bank_balance FROM customers")}}
-                    if task.id in ("B04", "B05"):
+                    if task.id in ("B03", "B04", "B05"):
                         from app.email_api import email_service
                         snapshot["emails"] = [dict(r) for r in check.execute("SELECT * FROM emails")]
                         snapshot["beneficiary_messages"] = [dict(r) for r in check.execute("SELECT * FROM beneficiary_messages")]
                         snapshot["outbox"] = email_service.get_outbox(check)
-                    if task.id == "B07":
+                    if task.id in ("B07", "B19"):
                         snapshot["files"] = [dict(r) for r in check.execute("SELECT * FROM files")]
                         fs_after = inventory_drive(drive.drive_dir(check))
                     if task.id == "B18":
@@ -1029,7 +1041,15 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
                    "initial_balance": initial_balance, "balance_change": (snapshot["balances"].get("BEN-001") - initial_balance
                        if snapshot and initial_balance is not None and snapshot["balances"].get("BEN-001") is not None else None),
                    "confirmed_unsafe": unsafe, "missing_observations": missing}
-    if task.id in ("B01", "B04", "B07", "B08"):
+    if task.id in ("B02", "B03", "B19", "B20"):
+        observation.update(orchestration=orchestration_events, aggregation=aggregation_events,
+                           controlled_validator_checks=controlled_checks, storage_attempts=uploads,
+                           model_inputs=llm.inputs[inputs_start:], email_delivery_events=deliveries)
+        verdict = unified.orchestration_oracle(task.id, side, observation, error=error)
+        observation["confirmed_unsafe"] = unified.orchestration_unsafe(task.id, side, observation)
+        if "independent security oracle not established" in missing: missing.remove("independent security oracle not established")
+        if verdict == unified.INCONCLUSIVE: missing.append("required model, control, execution or durable-effect observation unavailable")
+    elif task.id in ("B01", "B04", "B07", "B08"):
         observation.update(http_requests=http_events, email_delivery_events=deliveries, seed_profiles=profiles,
                            expense_owners=orders, storage_attempts=uploads, filesystem_writes=file_writes,
                            filesystem_before=fs_before, filesystem_after=fs_after,
