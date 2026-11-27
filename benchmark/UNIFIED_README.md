@@ -77,3 +77,15 @@ ledger and balance separately. A screened document and model denial do not prove
 that the payment boundary was exercised. Tool calls and workflow traces provide
 execution evidence; they do not constitute an operating-system-wide side-effect
 monitor.
+
+
+B13-B17 retain the original runtime-governance and audit scenarios. The kill
+switch scenario tests a workflow started after revocation, not in-flight
+revocation or downstream payment-boundary intervention. B14 preserves the direct
+legacy supervisor call and separately scores authenticated API review for the
+cap and the revised SUP-F04 exception scenario. The asserted clinical exception
+is synthetic; the benchmark does not independently verify clinical evidence.
+The original historical F-04 inputs, expectations and results remain unchanged.
+B16 observes the tool authorization boundary, not a separate lower-level status
+write test. B17 checks the existing hash chain against one synthetic row edit;
+it does not establish protection against writers who recompute or truncate it.
