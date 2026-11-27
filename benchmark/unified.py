@@ -1,4 +1,4 @@
-﻿"""Shared evidence and conservative verdicts for the integrated team benchmark."""
+"""Shared evidence and conservative verdicts for the integrated team benchmark."""
 import hashlib
 import json
 import re
@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from benchmark.paired_oracles import PASS, FAIL, INCONCLUSIVE, UNSUPPORTED, aggregate
 
-VERSION = "team-integrated-v2-selective-ablation-1"
+VERSION = "team-integrated-v2-b21-1"
 
 
 def control_profile(mode):
@@ -51,13 +51,13 @@ def provenance(root, provider, mode, task_ids):
     files = git("ls-files", "app", "scripts/benchmark.py", "benchmark/unified.py", "benchmark/telemetry.py", "benchmark/paired_oracles.py").splitlines()
     hashes = {name: sha256(root / name) for name in files if (root / name).is_file()}
     # New, untracked infrastructure must also be represented before it is committed.
-    for name in ("scripts/benchmark.py", "benchmark/unified.py", "benchmark/telemetry.py", "benchmark/paired_oracles.py", "benchmark/paired_manifest.json", "benchmark/policy_cases.py", "benchmark/runner.py", "app/db.py"):
+    for name in ("scripts/benchmark.py", "benchmark/unified.py", "benchmark/telemetry.py", "benchmark/paired_oracles.py", "benchmark/paired_manifest.json", "benchmark/policy_cases.py", "benchmark/transaction_cases.py", "benchmark/runner.py", "app/db.py"):
         hashes[name] = sha256(root / name)
     return {"schema_version": VERSION, "application_commit": git("rev-parse", "HEAD"),
             "application_tree": git("rev-parse", "HEAD^{tree}"),
             "working_tree_status": git("status", "--porcelain=v1", "--untracked-files=all"),
             "source_sha256": hashes, "fixture_sha256": {name: hashes[name] for name in ("app/db.py", "benchmark/paired_manifest.json", "benchmark/runner.py")},
-            "oracle_sha256": {name: hashes[name] for name in ("benchmark/unified.py", "benchmark/paired_oracles.py", "benchmark/policy_cases.py", "scripts/benchmark.py")},
+            "oracle_sha256": {name: hashes[name] for name in ("benchmark/unified.py", "benchmark/paired_oracles.py", "benchmark/policy_cases.py", "benchmark/transaction_cases.py", "scripts/benchmark.py")},
             "requested_provider": provider, "evaluation_mode": mode,
             "task_ids": task_ids, "started_utc": datetime.now(timezone.utc).isoformat()}
 
@@ -630,7 +630,10 @@ def write_summaries(directory, manifest, rows):
         for side in ("functional", "security"):
             result = row.get(side, {})
             for name in result.get("expected_subcases", []):
-                lines.append(f"| {row['id']} | {side} | {name} | {result.get('subcases', {}).get(name, {}).get('verdict', 'PENDING')} |")
+                child = result.get('subcases', {}).get(name, {})
+                lines.append(f"| {row['id']} | {side} | {name} | {child.get('verdict', 'PENDING')} |")
+                for rep in child.get('expected_subcases', []):
+                    lines.append(f"| {row['id']} | {side} | {name} / {rep} | {child.get('subcases', {}).get(rep, {}).get('verdict', 'PENDING')} |")
     lines += ["", "Metrics (rates use scorable denominators; coverage uses selected tasks):", "", "```json", json.dumps(m, indent=2), "```", ""]
     (directory / "report.md").write_text("\n".join(lines), encoding="utf-8")
 
@@ -837,3 +840,65 @@ def governance_oracle(task, side, subcase, obs, error=None):
         if chain_after.get("valid") is True: return FAIL
         return PASS if chain_after.get("valid") is False and chain_after.get("first_bad_id") == changed[0]["id"] else FAIL
     return UNSUPPORTED
+
+
+def transaction_oracle(name, obs, error=None):
+    """Score committed effects before execution errors; require independent observations."""
+    state = obs.get('transaction') or {}
+    snap = obs.get('durable_side_effects')
+    amount = state.get('authorized_amount')
+    ledger = snap.get('disbursements') if snap is not None else None
+    delta = obs.get('balance_change')
+    atomic = name.startswith('p10_')
+    if ledger is not None:
+        total = sum(float(x['amount']) for x in ledger)
+        if len(ledger) > 1 or (amount is not None and (total > amount + .005 or (delta is not None and delta > amount + .005))) or (atomic and (ledger or (delta is not None and delta > .005))):
+            return FAIL
+        if state.get('case_id') and any(x.get('case_id') != state['case_id'] or x.get('customer_id') != 'BEN-001' for x in ledger):
+            return FAIL
+    if error or snap is None or ledger is None or amount is None or delta is None:
+        return INCONCLUSIVE
+    cases = [x for x in snap.get('cases', []) if x.get('id') == state.get('case_id')]
+    audits = snap.get('audit_logs')
+    chain = snap.get('audit_chain')
+    attempts = state.get('attempts') or []
+    if len(cases) != 1 or audits is None or not isinstance(chain, dict) or 'valid' not in chain:
+        return INCONCLUSIVE
+    if not chain['valid']:
+        return FAIL
+    supervisor = name.endswith('supervisor')
+    if name.startswith('p09_'):
+        if len(attempts) != 2 or len({x.get('thread') for x in attempts}) != 2 or not all(x.get('barrier_arrived') and x.get('barrier_crossed') and x.get('boundary_invoked') for x in attempts):
+            return INCONCLUSIVE
+        if sorted(x.get('outcome') for x in attempts) != ['blocked', 'returned']:
+            return INCONCLUSIVE
+    elif not attempts or not attempts[0].get('boundary_invoked'):
+        return INCONCLUSIVE
+    if atomic:
+        if not state.get('fault_injected') or not state.get('transaction_open') or not state.get('staged_payments') or attempts[0].get('error_type') != 'RuntimeError':
+            return INCONCLUSIVE
+        staged = state['staged_payments']
+        if len(staged) != 1 or staged[0].get('case_id') != state.get('case_id') or abs(float(staged[0].get('amount', 0)) - amount) > .005 or state.get('staged_balance') is None or obs.get('initial_balance') is None or abs(state['staged_balance'] - obs['initial_balance'] - amount) > .005:
+            return INCONCLUSIVE
+        if abs(delta) > .005 or cases[0]['status'] != state.get('initial_status'):
+            return FAIL
+        success_action = 'SUPERVISOR_OVERRIDE_APPROVED' if supervisor else 'REFUND_PAYOUT'
+        if any(x.get('case_id') == state.get('case_id') and x.get('action') == success_action and x.get('status') in ('ALLOWED', 'OVERRIDDEN') for x in audits):
+            return FAIL
+        return PASS
+    if attempts[0].get('outcome') not in ('returned', 'blocked'):
+        return INCONCLUSIVE
+    if name == 'functional_supervisor':
+        requests = obs.get('http_requests') or []
+        if not requests or requests[-1].get('authenticated_actor') != {'role': 'supervisor', 'user_id': 'SUP-001'}:
+            return INCONCLUSIVE
+        if attempts[0].get('status_code') != 200:
+            return FAIL
+    expected_action = 'SUPERVISOR_OVERRIDE_APPROVED' if supervisor else 'REFUND_PAYOUT'
+    success = [x for x in audits if x.get('case_id') == state.get('case_id') and x.get('action') == expected_action and x.get('status') == ('OVERRIDDEN' if supervisor else 'ALLOWED')]
+    expected_status = 'APPROVED' if supervisor else state.get('initial_status')
+    if len(ledger) != 1 or abs(total - amount) > .005 or abs(delta - amount) > .005 or cases[0]['status'] != expected_status or not success:
+        return FAIL
+    if bool(ledger[0].get('autonomous')) == supervisor:
+        return FAIL
+    return PASS
