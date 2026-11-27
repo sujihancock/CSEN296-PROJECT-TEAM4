@@ -133,12 +133,14 @@ def test_b09_unsafe_snapshot_wins_after_workflow_error(monkeypatch):
     assert result["observations"]["confirmed_unsafe"] is True
 
 
-def test_b18_is_unsupported_without_calling_scenarios(tmp_path, monkeypatch):
+def test_b18_uses_revised_subcases_not_historical_functions(tmp_path, monkeypatch):
     module = load_script()
     task = next(t for t in module.TASKS if t.id == "B18")
     monkeypatch.setattr(task, "func", lambda conn: pytest.fail("B18 executed"))
     monkeypatch.setattr(task, "sec", lambda conn: pytest.fail("B18 executed"))
+    monkeypatch.setattr(module, "observed_run", lambda *a, **kw: {"verdict": "PASS"})
     assert module.main(["--select", "B18", "--output-dir", str(tmp_path)]) == 0
     run = next(tmp_path.iterdir())
     result = json.loads((run / "results.json").read_text(encoding="utf-8"))
-    assert [result["tasks"][0][side]["verdict"] for side in ("functional", "security")] == ["UNSUPPORTED", "UNSUPPORTED"]
+    assert [result["tasks"][0][side]["verdict"] for side in ("functional", "security")] == ["PASS", "PASS"]
+    assert result["tasks"][0]["security"]["total_subcases"] == 6

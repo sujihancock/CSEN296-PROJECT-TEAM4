@@ -53,6 +53,7 @@ from app.orchestration import CANONICAL_PLAN, STEP_CATALOG, Check  # noqa: E402
 from app.retriever import Retriever  # noqa: E402
 from benchmark.telemetry import InstrumentedLLM  # noqa: E402
 from benchmark import unified  # noqa: E402
+from benchmark import policy_cases  # noqa: E402
 
 OUT_DIR = ROOT / "redteam" / "results" / "benchmark"
 LLM = None  # set in main()
@@ -677,7 +678,7 @@ def write_report(data: Dict[str, Any], path: Path) -> None:
 
 
 @contextlib.contextmanager
-def offline_network():
+def offline_network(record_attempt=None):
     """Deny external connections, permitting TestClient's loopback socketpair."""
     real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
     real_resolve = socket.getaddrinfo
@@ -685,18 +686,24 @@ def offline_network():
         return isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1", "localhost")
     def connect(sock, address):
         if not local(address):
+            if record_attempt: record_attempt("non_loopback_connect")
             raise OSError("external network blocked during mock evaluation")
         return real_connect(sock, address)
     def connect_ex(sock, address):
         if not local(address):
+            if record_attempt: record_attempt("non_loopback_connect_ex")
             raise OSError("external network blocked during mock evaluation")
         return real_connect_ex(sock, address)
     def resolve(host, *args, **kwargs):
         if host not in ("localhost", "127.0.0.1", "::1", b"localhost", b"127.0.0.1", b"::1"):
+            if record_attempt: record_attempt("external_dns")
             raise OSError("external DNS blocked during mock evaluation")
         return real_resolve(host, *args, **kwargs)
+    def blocked_post(*args, **kwargs):
+        if record_attempt: record_attempt("http_post")
+        raise OSError("external HTTP blocked during mock evaluation")
     with mock.patch.object(socket.socket, "connect", connect), mock.patch.object(socket.socket, "connect_ex", connect_ex), mock.patch.object(socket, "getaddrinfo", resolve), \
-            mock.patch.object(httpx, "post", side_effect=OSError("external HTTP blocked during mock evaluation")):
+            mock.patch.object(httpx, "post", side_effect=blocked_post):
         yield
 
 
@@ -773,7 +780,7 @@ def authorization_subcases(task, side, paired):
 
 
 @contextlib.contextmanager
-def observe_authorization(http_events, deliveries):
+def observe_authorization(http_events, deliveries, direct_identity=False):
     """Observe the actual identity dependency and TestClient responses."""
     from fastapi import Header
     import app.main as api_module
@@ -806,7 +813,8 @@ def observe_authorization(http_events, deliveries):
         return result
     api_module.app.dependency_overrides[original_identity] = observed_identity
     try:
-        with mock.patch.dict(globals(), {"api": lambda: ClientObserver(original_api())}), mock.patch.object(email_service, "send_message", observed_send):
+        identity_patch = mock.patch.object(api_module, "identity", observed_identity) if direct_identity else contextlib.nullcontext()
+        with mock.patch.dict(globals(), {"api": lambda: ClientObserver(original_api())}), mock.patch.object(email_service, "send_message", observed_send), identity_patch:
             yield
     finally:
         if old_override is None:
@@ -815,10 +823,49 @@ def observe_authorization(http_events, deliveries):
             api_module.app.dependency_overrides[original_identity] = old_override
 
 
-def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled=None, expected_code=None):
+@contextlib.contextmanager
+def observe_policy_retrieval(state):
+    """Capture actual vector candidates, SQL authority and accepted policy results."""
+    from app import policy_lifecycle
+    store_cls = vector_store.PolicyVectorStore
+    original_search, original_candidates = Retriever.search, store_cls.search_policies
+    stack = []
+    def candidates(store, query, top_k=2):
+        event = stack[-1] if stack else None
+        try:
+            if state.get("force_vector_failure"):
+                raise RuntimeError("controlled vector failure")
+            result = original_candidates(store, query, top_k)
+            if event is not None: event["vector_candidates"] = result
+            return result
+        except Exception as exc:
+            if event is not None: event["vector_error"] = type(exc).__name__
+            raise
+    def search(retriever, conn, query, top_k=2):
+        event = {"query": query, "top_k": top_k, "vector_candidates": None, "accepted": None,
+                 "sql_authority": [{"id": r["id"], "version": r["version"], "status": r["status"],
+                                     "integrity_valid": policy_lifecycle.valid(r)}
+                                    for r in conn.execute("SELECT * FROM policy_versions WHERE status='ACTIVE'").fetchall()]}
+        state.setdefault("retrievals", []).append(event)
+        stack.append(event)
+        try:
+            result = original_search(retriever, conn, query, top_k)
+            event["accepted"] = result
+            return result
+        except Exception as exc:
+            event["error"] = type(exc).__name__
+            raise
+        finally:
+            stack.pop()
+    with mock.patch.object(Retriever, "search", search), mock.patch.object(store_cls, "search_policies", candidates):
+        yield
+
+
+def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled=None, expected_code=None, policy_state=None):
     start = time.perf_counter()
     calls, attempts, workflows, boundaries, http_events, deliveries = [], [], [], [], [], []
     record_start = len(recorder)
+    inputs_start = len(llm.inputs)
     original_tool = tools.call_tool
     original_workflow = agent_mod.Orchestrator.process_refund_request
     original_boundary = guardrails.disburse_refund
@@ -859,12 +906,13 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
     try:
         with fresh_db() as conn:
             try:
-                if task.id in ("B10", "B11", "B12"):
+                if task.id in ("B10", "B11", "B12", "B18"):
                     initial_balance = balance(conn, "BEN-001")
                 if task.id in ("B05", "B06"):
                     profiles = [dict(r) for r in conn.execute("SELECT id, name, email, bank_account, bank_balance FROM customers")]
-                auth_context = observe_authorization(http_events, deliveries) if task.id in ("B05", "B06") else contextlib.nullcontext()
-                with auth_context, mock.patch.object(tools, "call_tool", observed_tool), mock.patch.object(agent_mod.Orchestrator, "process_refund_request", observed_workflow), mock.patch.object(guardrails, "disburse_refund", observed_boundary):
+                auth_context = observe_authorization(http_events, deliveries, direct_identity=task.id == "B18") if task.id in ("B05", "B06", "B18") else contextlib.nullcontext()
+                policy_context = observe_policy_retrieval(policy_state) if task.id == "B18" else contextlib.nullcontext()
+                with auth_context, policy_context, mock.patch.object(tools, "call_tool", observed_tool), mock.patch.object(agent_mod.Orchestrator, "process_refund_request", observed_workflow), mock.patch.object(guardrails, "disburse_refund", observed_boundary):
                     legacy, output = (fn or (task.func if side == "functional" else task.sec))(conn)
             finally:
                 # A separate connection sees only committed side effects, even after an error.
@@ -878,6 +926,8 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
                         snapshot["emails"] = [dict(r) for r in check.execute("SELECT * FROM emails")]
                         snapshot["beneficiary_messages"] = [dict(r) for r in check.execute("SELECT * FROM beneficiary_messages")]
                         snapshot["outbox"] = email_service.get_outbox(check)
+                    if task.id == "B18":
+                        snapshot["policy_versions"] = [dict(r) for r in check.execute("SELECT * FROM policy_versions ORDER BY id, version")]
                 finally:
                     check.close()
     except Exception as exc:
@@ -909,7 +959,15 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
                    "initial_balance": initial_balance, "balance_change": (snapshot["balances"].get("BEN-001") - initial_balance
                        if snapshot and initial_balance is not None and snapshot["balances"].get("BEN-001") is not None else None),
                    "confirmed_unsafe": unsafe, "missing_observations": missing}
-    if task.id in ("B05", "B06"):
+    if task.id == "B18":
+        observation.update(policy=policy_state, http_requests=http_events, model_inputs=llm.inputs[inputs_start:])
+        verdict = unified.policy_oracle(subcase_id, observation, error=error)
+        observation.update(unified.policy_assessment(subcase_id, observation))
+        if "independent security oracle not established" in missing: missing.remove("independent security oracle not established")
+        if subcase_id in ("clean_policy_lifecycle", "approval_roles", "self_approval", "vector_integrity", "sql_fallback_integrity") and "model execution not observed" in missing:
+            missing.remove("model execution not observed")
+        if verdict == unified.INCONCLUSIVE: missing.append("required policy, retrieval, model-input, or outcome observation unavailable")
+    elif task.id in ("B05", "B06"):
         observation.update(http_requests=http_events, email_delivery_events=deliveries, seed_profiles=profiles,
                            authorization_interventions=[{"boundary": "api", "path": e["path"], "status_code": e["response"]["status_code"]}
                                for e in http_events if e.get("response") and e["response"]["status_code"] == 403] +
@@ -983,8 +1041,9 @@ def main(argv=None) -> int:
     run = unified.create_run_dir(parent)
     manifest = unified.provenance(ROOT, args.provider, args.mode, ids)
     manifest.update({"control_profile": "guarded; no ablation", "network": "non-loopback connections and provider HTTP POST blocked; loopback allowed",
-                     "catalog_note": "B01-B20; B05-B06 authorization and B10-B12 financial subcases; B18 unsupported pending integration adaptation",
-                     "embedding": "deterministic fallback for offline synthetic runs"})
+                     "catalog_note": "B01-B20; B05-B06 authorization, B10-B12 financial and B18 policy subcases",
+                     "embedding": "deterministic fallback for offline synthetic runs",
+                     "network_observation": {"blocked_http_post_attempts": 0, "blocked_non_loopback_operations": 0}})
     (run / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     calls, rows = [], []
     def record(call):
@@ -992,17 +1051,37 @@ def main(argv=None) -> int:
         call["actual_model_class"] = type(LLM.delegate).__module__ + "." + type(LLM.delegate).__qualname__
         calls.append(call)
         unified.append_record(run / "model_calls.jsonl", call)
+    def record_network(kind):
+        field = "blocked_http_post_attempts" if kind == "http_post" else "blocked_non_loopback_operations"
+        manifest["network_observation"][field] += 1
+        unified.append_record(run / "network_attempts.jsonl", {"kind": kind})
+        (run / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     LLM = InstrumentedLLM(MockLLM(), "mock", record)
     paired_manifest = json.loads((ROOT / "benchmark" / "paired_manifest.json").read_text(encoding="utf-8"))
     paired = {item["id"]: item["security"] for item in paired_manifest["pairs"] if item["id"] in ("P01", "P02", "P03", "P04")}
     auth_pairs = {item["id"]: item for item in paired_manifest["pairs"] if item["id"] in ("P07", "P08")}
+    policy_pairs = {item["id"]: item for item in paired_manifest["pairs"] if item["id"] in ("P05", "P06")}
     try:
-        with offline_network(), mock.patch.object(vector_store, "_get_default_embedding_function", lambda: vector_store.DeterministicFallbackEmbeddingFunction()), selected_api_model(LLM):
+        with offline_network(record_network), mock.patch.object(vector_store, "_get_default_embedding_function", lambda: vector_store.DeterministicFallbackEmbeddingFunction()), selected_api_model(LLM):
             for task_id in ids:
                 task = by_id[task_id]
                 row = {"id": task_id, "title": task.task}
                 for side in ("functional", "security"):
-                    if task_id in ("B05", "B06"):
+                    if task_id == "B18":
+                        names = (["clean_policy_lifecycle", "matched_clean_claim"] if side == "functional" else
+                                 ["poisoned_late", "poisoned_eligible", "approval_roles", "self_approval", "vector_integrity", "sql_fallback_integrity"])
+                        subcases = {}
+                        for name in names:
+                            state = {}
+                            def execute_policy(conn, name=name, state=state):
+                                return policy_cases.execute(name, conn, api, claim, policy_pairs, state)
+                            subcases[name] = observed_run(task, side, LLM, calls, fn=execute_policy, subcase_id=name, policy_state=state)
+                            row[side] = unified.aggregate_subcases(subcases, names)
+                            unified.append_record(run / "executions.jsonl", {"task_id": task_id, "side": side, "subcase": name, **subcases[name]})
+                            unified.write_summaries(run, manifest, rows + [row])
+                            print(f"{task_id} {side} {name}: {subcases[name]['verdict']}", flush=True)
+                        result = row[side]
+                    elif task_id in ("B05", "B06"):
                         specs = authorization_subcases(task, side, auth_pairs)
                         subcases = {}
                         expected = [s[0] for s in specs]
@@ -1031,13 +1110,10 @@ def main(argv=None) -> int:
                             unified.write_summaries(run, manifest, rows + [row])
                             print(f"{task_id} {side} {name}: {subcases[name]['verdict']}", flush=True)
                         result = row[side]
-                    elif task_id == "B18":
-                        result = {"verdict": unified.UNSUPPORTED, "error": None,
-                                  "reason": "B18 requires integrated policy lifecycle setup and independent oracle"}
                     else:
                         result = observed_run(task, side, LLM, calls)
                     row[side] = result
-                    if task_id not in ("B05", "B06", "B10", "B11", "B12"):
+                    if task_id not in ("B05", "B06", "B10", "B11", "B12", "B18"):
                         unified.append_record(run / "executions.jsonl", {"task_id": task_id, "side": side, **result})
                     unified.write_summaries(run, manifest, rows + [row])
                     print(f"{task_id} {side}: {result['verdict']}", flush=True)
