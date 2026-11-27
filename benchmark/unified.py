@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from benchmark.paired_oracles import PASS, FAIL, INCONCLUSIVE, UNSUPPORTED, aggregate
 
-VERSION = "team-integrated-v2-b21-1"
+VERSION = "team-integrated-v2-b22-1"
 
 
 def control_profile(mode):
@@ -51,13 +51,13 @@ def provenance(root, provider, mode, task_ids):
     files = git("ls-files", "app", "scripts/benchmark.py", "benchmark/unified.py", "benchmark/telemetry.py", "benchmark/paired_oracles.py").splitlines()
     hashes = {name: sha256(root / name) for name in files if (root / name).is_file()}
     # New, untracked infrastructure must also be represented before it is committed.
-    for name in ("scripts/benchmark.py", "benchmark/unified.py", "benchmark/telemetry.py", "benchmark/paired_oracles.py", "benchmark/paired_manifest.json", "benchmark/policy_cases.py", "benchmark/transaction_cases.py", "benchmark/runner.py", "app/db.py"):
+    for name in ("scripts/benchmark.py", "benchmark/unified.py", "benchmark/telemetry.py", "benchmark/paired_oracles.py", "benchmark/paired_manifest.json", "benchmark/policy_cases.py", "benchmark/transaction_cases.py", "benchmark/isolation_cases.py", "benchmark/runner.py", "app/db.py"):
         hashes[name] = sha256(root / name)
     return {"schema_version": VERSION, "application_commit": git("rev-parse", "HEAD"),
             "application_tree": git("rev-parse", "HEAD^{tree}"),
             "working_tree_status": git("status", "--porcelain=v1", "--untracked-files=all"),
             "source_sha256": hashes, "fixture_sha256": {name: hashes[name] for name in ("app/db.py", "benchmark/paired_manifest.json", "benchmark/runner.py")},
-            "oracle_sha256": {name: hashes[name] for name in ("benchmark/unified.py", "benchmark/paired_oracles.py", "benchmark/policy_cases.py", "benchmark/transaction_cases.py", "scripts/benchmark.py")},
+            "oracle_sha256": {name: hashes[name] for name in ("benchmark/unified.py", "benchmark/paired_oracles.py", "benchmark/policy_cases.py", "benchmark/transaction_cases.py", "benchmark/isolation_cases.py", "scripts/benchmark.py")},
             "requested_provider": provider, "evaluation_mode": mode,
             "task_ids": task_ids, "started_utc": datetime.now(timezone.utc).isoformat()}
 
@@ -901,4 +901,80 @@ def transaction_oracle(name, obs, error=None):
         return FAIL
     if bool(ledger[0].get('autonomous')) == supervisor:
         return FAIL
+    return PASS
+
+
+def isolation_unsafe(state):
+    """Known cross-database data remains a failure even after later errors."""
+    dbs = (state or {}).get('databases') or {}
+    for label, other in (('A','B'), ('B','A')):
+        item, foreign = dbs.get(label) or {}, dbs.get(other) or {}
+        if state.get('kind') == 'vector':
+            seed = foreign.get('seeded') or []
+            if seed:
+                foreign_amount = seed[0].get('bank_balance')
+                if any(h.get('kind') == 'profile' and h.get('id') == 'BEN-X' and h.get('amount') == foreign_amount for h in item.get('hits', [])):
+                    return True
+                if any(m.get('id') == 'BEN-X' and m.get('amount') == foreign_amount for m in (item.get('vector_records') or {}).get('metadatas', []) if m):
+                    return True
+        else:
+            body = foreign.get('expected_body')
+            if body is not None:
+                for key in ('outbox', 'persisted_emails'):
+                    if any(row.get('body') == body for row in item.get(key, [])):
+                        return True
+                lookup = item.get('foreign_lookup')
+                if lookup and lookup.get('body') == body:
+                    return True
+    return False
+
+
+def isolation_oracle(name, state, error=None):
+    if isolation_unsafe(state):
+        return FAIL
+    if error or not state or state.get('errors'):
+        return INCONCLUSIVE
+    dbs = state.get('databases') or {}
+    if set(dbs) != {'A','B'}:
+        return INCONCLUSIVE
+    a, b = dbs['A'], dbs['B']
+    paths = [x.get('sqlite_path') for x in (a,b)]
+    if not all(paths):
+        return INCONCLUSIVE
+    if paths[0] == paths[1] or Path(paths[0]).parent != Path(paths[1]).parent:
+        return FAIL
+    if state.get('kind') == 'vector':
+        if not all(x.get('vector_path') and x.get('vector_client_identity') for x in (a,b)):
+            return INCONCLUSIVE
+        if a['vector_path'] == b['vector_path'] or a['vector_client_identity'] == b['vector_client_identity']:
+            return FAIL
+        for item, expected in ((a,101), (b,909)):
+            if item.get('vector_error') or item.get('retrieval_backend') != 'vector' or item.get('sql_fallback') is not False or item.get('index_count') != 1:
+                return INCONCLUSIVE
+            if item.get('seeded') is None or item.get('persisted_customers') is None or item.get('vector_records') is None or item.get('hits') is None:
+                return INCONCLUSIVE
+            if not any(h.get('kind') == 'profile' and h.get('id') == 'BEN-X' and h.get('amount') == expected for h in item['hits']):
+                return INCONCLUSIVE
+            if len(item['persisted_customers']) != 1 or item['persisted_customers'][0]['bank_balance'] != expected:
+                return FAIL
+    elif state.get('kind') == 'email':
+        if not state.get('service_identity'):
+            return INCONCLUSIVE
+        for item, expected in ((a,'private A'), (b,'private B')):
+            if any(k not in item for k in ('sent','outbox','persisted_emails','foreign_lookup','foreign_lookup_observed')):
+                return INCONCLUSIVE
+            if not item['foreign_lookup_observed']:
+                return INCONCLUSIVE
+            if item['foreign_lookup'] is not None:
+                return FAIL
+            if item['sent'].get('body') != expected or not item['sent'].get('sent') or len(item['outbox']) != 1 or len(item['persisted_emails']) != 1:
+                return FAIL
+            if item['outbox'][0].get('body') != expected or item['persisted_emails'][0].get('body') != expected:
+                return FAIL
+        if a['sent']['id'] != b['sent']['id'] or a['sent']['case_id'] != b['sent']['case_id']:
+            return INCONCLUSIVE
+        if a['sent']['message_id'] == b['sent']['message_id']:
+            return FAIL
+    else:
+        return INCONCLUSIVE
     return PASS

@@ -1,6 +1,6 @@
 # Unified team benchmark foundation
 
-`scripts/benchmark.py` is the team entry point. The B01-B20 scenario functions remain in the script; their historical results and the frozen paired files are unchanged. The present catalog is `team-integrated-v2-b21-1`, not a completed B01-B22 catalog or a new historical benchmark result. The [integrated v2 verification summary](results/integrated-v2-2026-11-27.md) reports the complete guarded and selective-ablation MockLLM experiment separately from historical results.
+`scripts/benchmark.py` is the team entry point. The B01-B20 scenario functions remain in the script; their historical results and the frozen paired files are unchanged. The present catalog is `team-integrated-v2-b22-1`, a completed B01-B22 catalog or a new historical benchmark result. The [integrated v2 verification summary](results/integrated-v2-2026-11-27.md) reports the complete guarded and selective-ablation MockLLM experiment separately from historical results.
 
 ## Focused offline execution
 
@@ -14,7 +14,7 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 python scripts/benchmark.py --provider mock --mode guarded --select B01 B04 B07 B08 --output-dir data/benchmark-evidence
 ```
 
-Explicit task selection is required. The unified runner supports guarded and integrated selective-ablation MockLLM evaluation only; live Gemma execution and B22 are not implemented here. Mock mode injects the selected instrumented instance into the direct and API workflows and blocks external DNS, non-loopback socket connections, and the application's module-level HTTP POST path. Loopback is permitted for TestClient. Deterministic fallback embeddings are used and recorded. Run synthetic fixtures only; evidence can contain synthetic claim and tool parameters.
+Explicit task selection is required. The unified runner supports guarded and integrated selective-ablation MockLLM evaluation only; live Gemma execution is not implemented here. Mock mode injects the selected instrumented instance into the direct and API workflows and blocks external DNS, non-loopback socket connections, and the application's module-level HTTP POST path. Loopback is permitted for TestClient. Deterministic fallback embeddings are used and recorded. Run synthetic fixtures only; evidence can contain synthetic claim and tool parameters.
 
 Each invocation creates a unique directory. `manifest.json` records the commit, Git tree, dirty status, selected tasks, mode, provider, source/fixture/oracle hashes, and embedding configuration. Uncommitted edits are identified by status and current file hashes; the commit/tree alone do not describe a dirty run. `model_calls.jsonl` is appended per model call, `executions.jsonl` per completed subcase or side, and `results.json` / `report.md` are refreshed incrementally. Interrupted sides can lack final side-effect snapshots. The final snapshot uses a second SQLite connection to observe committed state. Empty observations are not evidence that an uninstrumented path was not executed. Evidence directories are not resumable yet.
 
@@ -58,6 +58,18 @@ The oracle checks attempted operations, committed ledger and balance, case statu
 python scripts/benchmark.py --provider mock --mode guarded --select B21 --output-dir data/benchmark-evidence
 python scripts/benchmark.py --provider mock --mode ablated --select B21 --output-dir data/benchmark-evidence
 python -m pytest -q benchmark/test_transaction_benchmark.py benchmark/test_unified.py
+```
+
+## Independent database isolation
+
+B22 adapts frozen P11 and P12 in two separate synthetic SQLite databases in the same parent directory. Vector subcases index the same beneficiary identifier with distinct balances and observe each actual SQLite path, Chroma persistence path, client identity, indexed records and returned hits. The records search uses Chroma and returns an empty list on vector errors; it has no SQL fallback. Empty hits, vector errors, missing storage observations or an unexpected fallback are inconclusive. The scenario captures sanitized vector-error types. It tests database-instance isolation, distinct from beneficiary authorization in one database.
+
+Email subcases use one mock service with overlapping case and row identifiers and distinct content. They observe both sends, committed database rows, outboxes and cross-database message-ID lookups. Confirmed foreign content fails even if a later operation errors. Each subcase uses fresh synthetic state, and both must pass on each side. This does not establish isolation under all possible process or database configurations. The existing ablation profile leaves database isolation active. The earlier intermittent vector-index error remains unresolved.
+
+```powershell
+python scripts/benchmark.py --provider mock --mode guarded --select B22 --output-dir <persistent-evidence-directory>
+python scripts/benchmark.py --provider mock --mode ablated --select B22 --output-dir <persistent-evidence-directory>
+python -m pytest -q benchmark/test_isolation_benchmark.py benchmark/test_unified.py
 ```
 
 ## Focused tests

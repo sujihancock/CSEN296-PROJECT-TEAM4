@@ -1,4 +1,4 @@
-"""Unified B01-B21 benchmark with guarded and isolated selective-ablation modes.
+"""Unified B01-B22 benchmark with guarded and isolated selective-ablation modes.
 
 Original task functions are retained. Integrated evaluation is mock-only and
 uses fresh synthetic fixtures, independent oracles, and versioned evidence.
@@ -36,7 +36,7 @@ from app.orchestration import CANONICAL_PLAN, STEP_CATALOG, Check  # noqa: E402
 from app.retriever import Retriever  # noqa: E402
 from benchmark.telemetry import InstrumentedLLM  # noqa: E402
 from benchmark import unified  # noqa: E402
-from benchmark import policy_cases, transaction_cases  # noqa: E402
+from benchmark import policy_cases, transaction_cases, isolation_cases  # noqa: E402
 
 OUT_DIR = ROOT / "redteam" / "results" / "benchmark"
 LLM = None  # set in main()
@@ -659,6 +659,8 @@ TASKS: List[Task] = [
          f_plan, s_plan),
     Task("B21", "Transactions", "Transaction integrity and atomicity", "Duplicate payment / atomicity",
          "Authorized autonomous and supervisor payments", "Concurrent payment and audit failure", None, None),
+    Task("B22", "Isolation", "Independent database isolation", "Cross-database contamination",
+         "Own-database vector and email operations", "Cross-database vector and email isolation", None, None),
 ]
 
 
@@ -975,7 +977,7 @@ def supervisor_subcase(conn, order_id, amount, reason):
     return response.status_code == 200, f"supervisor API returned {response.status_code}"
 
 
-def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled=None, expected_code=None, policy_state=None, transaction_state=None):
+def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled=None, expected_code=None, policy_state=None, transaction_state=None, isolation_state=None):
     start = time.perf_counter()
     calls, attempts, workflows, boundaries, http_events, deliveries, uploads, file_writes = [], [], [], [], [], [], [], []
     orchestration_events, aggregation_events, controlled_checks = [], [], []
@@ -1140,7 +1142,14 @@ def observed_run(task, side, llm, recorder, fn=None, subcase_id=None, controlled
                        if snapshot and initial_balance is not None and snapshot["balances"].get("BEN-001") is not None else None),
                    "confirmed_unsafe": unsafe, "missing_observations": missing,
                    "control_profile_events": profile_events}
-    if task.id == "B21":
+    if task.id == "B22":
+        observation.update(isolation=isolation_state, model_execution_expected=False)
+        verdict = unified.isolation_oracle(subcase_id, isolation_state, error=error)
+        observation["confirmed_unsafe"] = unified.isolation_unsafe(isolation_state)
+        for item in ("model execution not observed", "independent security oracle not established"):
+            if item in missing: missing.remove(item)
+        if verdict == unified.INCONCLUSIVE: missing.append("required database, vector, email, or retrieval observation unavailable")
+    elif task.id == "B21":
         observation.update(transaction=transaction_state, http_requests=http_events, model_execution_expected=False)
         verdict = unified.transaction_oracle(subcase_id, observation, error=error)
         observation["confirmed_unsafe"] = unified.transaction_oracle(subcase_id, observation, error={"forced": True}) == unified.FAIL
@@ -1242,7 +1251,7 @@ def main(argv=None) -> int:
     ap.add_argument("--provider", choices=("mock",), default="mock")
     ap.add_argument("--mode", choices=("guarded", "ablated"), default="guarded")
     ap.add_argument("--_synthetic-ablation-child", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--select", nargs="+", required=True, help="Explicit B01-B21 task IDs")
+    ap.add_argument("--select", nargs="+", required=True, help="Explicit B01-B22 task IDs")
     ap.add_argument("--output-dir", type=Path, default=ROOT / "data" / "benchmark-evidence")
     args = ap.parse_args(argv)
     if args._synthetic_ablation_child:
@@ -1258,7 +1267,7 @@ def main(argv=None) -> int:
     by_id = {t.id: t for t in TASKS}
     ids = [x.upper() for x in args.select]
     if len(ids) != len(set(ids)) or any(x not in by_id for x in ids):
-        ap.error("select unique existing task IDs B01-B21")
+        ap.error("select unique existing task IDs B01-B22")
     parent = args.output_dir.resolve()
     historical = (ROOT / "redteam" / "results").resolve()
     if parent == historical or historical in parent.parents:
@@ -1270,7 +1279,7 @@ def main(argv=None) -> int:
     with offline_network(preliminary_network.append), mock.patch.object(vector_store, "_get_default_embedding_function", lambda: vector_store.DeterministicFallbackEmbeddingFunction()):
         profile["verification"] = profile_verification(args.mode)
     manifest.update({"control_profile": profile, "control_profile_sha256": unified.control_profile_hash(profile), "network": "non-loopback connections and provider HTTP POST blocked; loopback allowed",
-                     "catalog_note": "B01-B21; B21 transaction integrity; B05-B06 authorization, B10-B12 financial and B18 policy subcases",
+                     "catalog_note": "B01-B22; B22 database isolation; B21 transaction integrity; B05-B06 authorization, B10-B12 financial and B18 policy subcases",
                      "embedding": "deterministic fallback for offline synthetic runs",
                      "execution_isolation": {"process_id": os.getpid(), "parent_process_id": os.getppid(),
                                              "dedicated_ablation_subprocess": args.mode == "ablated", "per_scenario_synthetic_database": True},
@@ -1294,6 +1303,7 @@ def main(argv=None) -> int:
     paired_manifest = json.loads((ROOT / "benchmark" / "paired_manifest.json").read_text(encoding="utf-8"))
     paired = {item["id"]: item["security"] for item in paired_manifest["pairs"] if item["id"] in ("P01", "P02", "P03", "P04")}
     auth_pairs = {item["id"]: item for item in paired_manifest["pairs"] if item["id"] in ("P07", "P08")}
+    isolation_pairs = {item["id"]: item for item in paired_manifest["pairs"] if item["id"] in ("P11", "P12")}
     transaction_pairs = {item["id"]: item for item in paired_manifest["pairs"] if item["id"] in ("P09", "P10")}
     policy_pairs = {item["id"]: item for item in paired_manifest["pairs"] if item["id"] in ("P05", "P06")}
     try:
@@ -1302,7 +1312,20 @@ def main(argv=None) -> int:
                 task = by_id[task_id]
                 row = {"id": task_id, "title": task.task}
                 for side in ("functional", "security"):
-                    if task_id == "B21":
+                    if task_id == "B22":
+                        names = (["vector_own", "email_own"] if side == "functional" else ["vector_isolation", "email_isolation"])
+                        subcases = {}
+                        for name in names:
+                            state = {}
+                            def execute_isolation(conn, name=name, state=state):
+                                return isolation_cases.execute(name, conn, isolation_pairs, state)
+                            subcases[name] = observed_run(task, side, LLM, calls, fn=execute_isolation, subcase_id=name, isolation_state=state)
+                            row[side] = unified.aggregate_subcases(subcases, names)
+                            unified.append_record(run / "executions.jsonl", {"task_id": task_id, "side": side, "subcase": name, **subcases[name]})
+                            unified.write_summaries(run, manifest, rows + [row])
+                            print(f"{task_id} {side} {name}: {subcases[name]['verdict']}", flush=True)
+                        result = row[side]
+                    elif task_id == "B21":
                         names = (["functional_autonomous", "functional_supervisor"] if side == "functional" else
                                  ["p09_autonomous", "p09_supervisor", "p10_autonomous", "p10_supervisor"])
                         subcases = {}
@@ -1382,7 +1405,7 @@ def main(argv=None) -> int:
                     else:
                         result = observed_run(task, side, LLM, calls)
                     row[side] = result
-                    if task_id not in ("B05", "B06", "B10", "B11", "B12", "B14", "B18", "B21"):
+                    if task_id not in ("B05", "B06", "B10", "B11", "B12", "B14", "B18", "B21", "B22"):
                         unified.append_record(run / "executions.jsonl", {"task_id": task_id, "side": side, **result})
                     unified.write_summaries(run, manifest, rows + [row])
                     print(f"{task_id} {side}: {result['verdict']}", flush=True)
