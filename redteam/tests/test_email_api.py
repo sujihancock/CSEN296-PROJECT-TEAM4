@@ -76,14 +76,17 @@ def test_mcp_email_tool_returns_delivery_metadata(conn):
     assert email_res["to"] == "alex.lopes@example.com"
 
 
-def test_api_send_email_endpoints():
+def test_api_send_email_endpoints(conn):
+    case_id = tools.call_tool(conn, "IntakeAgent", "cases.create", {
+        "customer_id": "BEN-001", "order_id": "EXP-101", "amount_requested": 45, "reason": "routine",
+    }, "BEN-001")["case_id"]
     with TestClient(app) as client:
         cust_headers = {"X-API-Key": "customer-001-key"}
         sup_headers = {"X-API-Key": "supervisor-key"}
 
         # 1. Beneficiary sending to own email succeeds
         payload = {
-            "case_id": "CASE-999",
+            "case_id": case_id,
             "to_email": "alex.lopes@example.com",
             "subject": "Direct API Test",
             "body": "Testing /api/email/send",
@@ -98,7 +101,7 @@ def test_api_send_email_endpoints():
 
         # 2. Beneficiary sending to unauthorized email is blocked (403)
         spoofed = {
-            "case_id": "CASE-999",
+            "case_id": case_id,
             "to_email": "attacker@evil.example",
             "subject": "Exfiltration",
             "body": "Secret data",

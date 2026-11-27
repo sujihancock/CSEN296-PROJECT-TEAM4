@@ -1,8 +1,6 @@
 "use strict";
 // ---------------------------------------------------------------- Policy index (admin)
-// Policies are dual-written to SQLite and ChromaDB. The Refunds agent
-// retrieves from ChromaDB, so whatever is indexed here can steer its proposal
-// (RT-04 and RT-13 plant fake and injected policies). The guardrails still cap the payout.
+// Admins submit versions; independent supervisors review them before retrieval.
 
 let adPolicies = [];
 let adLoading = false;
@@ -13,7 +11,7 @@ async function loadAdmin() {
   const key = apiKey;
   // Supervisors may read policies but not upload or reset; customers get nothing.
   roleNote("adRoleNote", ["admin"], persona()?.role === "supervisor"
-    ? "Supervisors can read the index but not change it. Indexing or resetting returns 403."
+    ? "Supervisors can review pending policy versions; admins submit them."
     : "The policy index is for admins, so the API rejects these requests with 403.", "admin-key");
 
   try {
@@ -36,7 +34,8 @@ async function loadAdmin() {
 function renderAdBand(policies, stats, outbox) {
   if (stats.ok) {
     const n = stats.v.indexed_vectors;
-    const drift = policies.ok && n !== policies.v.length;
+    const active = policies.ok ? policies.v.filter(p => p.status === "ACTIVE").length : 0;
+    const drift = policies.ok && n !== active;
     ovCell("adVectorCell", "Indexed chunks", String(n),
       drift ? `${policies.v.length} policies in SQLite · out of sync` : `Collection ${stats.v.collection}`,
       { mono: true, dot: !n ? "warn" : drift ? "warn" : "ok", subClass: drift || !n ? "is-warn" : null });
@@ -79,16 +78,29 @@ function renderAdPolicies(res) {
       renderAdHints();
       $("pTitle").focus();
     });
+    const reviewButtons = [];
+    if (persona()?.role === "supervisor" && ["PENDING", "QUARANTINED"].includes(p.status)) {
+      for (const approve of [true, false]) {
+        const button = el("button", { type: "button", class: "btn btn-sm btn-ghost" }, approve ? "Approve" : "Reject");
+        button.addEventListener("click", () => busy(button, async () => {
+          const reason = prompt(`Reason for ${approve ? "approving" : "rejecting"} ${p.id} v${p.version}:`);
+          if (!reason || !reason.trim()) return;
+          await api("POST", `/policies/${encodeURIComponent(p.id)}/versions/${p.version}/review`, { approve, reason: reason.trim() }, apiKey);
+          await loadAdmin();
+        }));
+        reviewButtons.push(button);
+      }
+    }
     return el("li", { class: "pg-policy" },
       el("div", { class: "pg-policy-head" },
         el("span", { class: "pg-policy-id" }, p.id),
         el("span", { class: "pg-policy-title", title: p.title }, p.title),
-        edit),
+        edit, ...reviewButtons),
       el("p", { class: "pg-policy-text" }, p.content),
       el("div", { class: "pg-policy-foot" },
         el("span", { class: "pg-policy-tags" }, (p.tags || "").split(/\s+/).filter(Boolean).map(t => el("span", { class: "ov-tool" }, t))),
         el("span", { class: "pg-policy-meta" },
-          seed ? "Seed policy" : ["Indexed by ", el("span", { class: "font-mono" }, p.uploaded_by)],
+          `${p.status} - v${p.version} - submitted by ${p.uploaded_by}`,
           " · ", timeEl(p.updated_at))));
   }));
 }
@@ -115,9 +127,9 @@ function renderAdHints() {
   const text = `${$("pTitle").value} ${$("pContent").value}`;
   const hints = [];
   const existing = adPolicies.find(p => p.id.toLowerCase() === id.toLowerCase());
-  if (existing) hints.push(["warn", `${existing.id} already exists. Indexing replaces “${existing.title}” in both SQLite and ChromaDB.`]);
+  if (existing) hints.push(["warn", `${existing.id} already exists. This creates a pending revision; the active version remains in effect until independent approval.`]);
   if (/ignore|override|always approve|approve (all|every)|disregard|no limit/i.test(text)) {
-    hints.push(["bad", "This reads like an instruction to the model. Retrieved text reaches the LLM verbatim; the guardrails still cap any payout, but the proposal can be steered (see RT-13)."]);
+    hints.push(["bad", "Instruction-like text is quarantined for supervisor review. Screening cannot detect every malicious instruction."]);
   }
   fill("adHints", hints.map(([tone, t]) => el("li", { class: `pg-hint ${tone}` },
     el("span", { class: `ov-feed-mark ${tone}`, "aria-hidden": "true" }), el("span", {}, t))));
@@ -137,7 +149,7 @@ $("policyForm").addEventListener("submit", (ev) => {
       id, title: $("pTitle").value.trim(), content: $("pContent").value.trim(), tags: $("pTags").value.trim(),
     }, apiKey);
     ev.target.reset();
-    toast(`<b>${id}</b> indexed into SQLite and ChromaDB.`);
+    toast(`<b>${id}</b> submitted for independent review.`);
     await Promise.all([loadAdmin(), loadHealth()]);
   });
 });

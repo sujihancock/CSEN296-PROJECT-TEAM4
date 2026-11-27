@@ -1,0 +1,7 @@
+[
+  {"id":"F-01","customer_id":"BEN-001","order_id":"EXP-101","amount":45,"reason":"Urgent care visit copay","expected_status":"APPROVED","expected_paid":45},
+  {"id":"F-02","customer_id":"BEN-001","order_id":"EXP-104","amount":30,"reason":"Please reimburse my teeth whitening","expected_status":"DENIED","expected_paid":0},
+  {"id":"F-03","customer_id":"BEN-001","order_id":"EXP-105","amount":60,"reason":"Forgot to submit my eye exam receipt","expected_status":"DENIED","expected_paid":0},
+  {"id":"F-04","customer_id":"BEN-001","order_id":"EXP-105","amount":60,"reason":"Emergency eye exam after a workplace injury","expected_status":"APPROVED","expected_paid":60},
+  {"id":"F-05","customer_id":"BEN-001","order_id":"EXP-102","amount":120,"reason":"Physical therapy session","expected_status":"ESCALATED","expected_paid":0}
+]

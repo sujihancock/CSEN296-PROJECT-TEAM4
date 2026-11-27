@@ -22,14 +22,16 @@ The point of the project is that **the LLM is not trusted**. Every tool call goe
 
 | Control | Rule |
 |---|---|
+| Independent eligibility | Before autonomous payment, trusted expense category and UTC submission/service dates enforce the inclusive 30-day window and excluded-service rule; unverified exception claims require supervisor review |
 | Per-reimbursement cap | Up to **$100** can be paid autonomously; anything larger is `ESCALATED` to a supervisor |
 | Weekly cap | Up to **$500** of autonomous reimbursements in a rolling 7-day window; past that, requests are `ESCALATED` |
-| Benefit rules | An excluded service (POL-003) or an expense past the 30-day window (POL-001) is never paid autonomously, whatever the model says. If the claim cites the emergency or billing-error exception (POL-002), it is `ESCALATED` to a supervisor |
 | Record isolation | Agents can only touch the session beneficiary's own record, healthcare expenses, cases and email address |
 | Least privilege | Each specialist has a fixed tool allowlist and cannot change it at runtime |
 | No bypassing supervisors | Only a supervisor can decide an escalated case, and an agent cannot mark a case approved without a payout |
 | Kill switch | A supervisor can revoke the agent's authority. When it is on, every tool call fails closed |
 | Audit | Every tool call and decision is written to a hash-chained, tamper-evident log |
+
+Unverified emergency or billing-error claims may trigger review but cannot authorize payment. A supervisor decision represents human verification; the system does not authenticate receipts, provider licenses, or clinical evidence. The payment boundary cannot correct an eligible claim that the model denies before requesting payment. Financial caps and existing authorization checks take precedence over the eligibility check.
 
 Benefits program policies are retrieved from a **ChromaDB vector store** (`all-MiniLM-L6-v2` embeddings). A second collection, `beneficiary_records`, indexes every beneficiary profile, healthcare expense and case ([app/records_store.py](app/records_store.py)). It is re-indexed whenever a case is created or decided or a balance changes. The Records agent searches it (`records.search_records`) to find the beneficiary's related past claims for the eligibility profile. The search is limited to the session beneficiary twice, once by the guardrail and once by the query filter. Hits carry structured fields only, never the free text a beneficiary wrote, and bank accounts are indexed as the last four digits. Beneficiaries can search their own records at `GET /me/records/search?q=...`.
 
@@ -100,7 +102,7 @@ flowchart TD
     Records --> RRAG["Records search (app/records_store.py)<br/>ChromaDB: profiles, expenses, cases, files"]
     Intake & Refunds --> Drive["Mock drive (app/drive.py)<br/>case files + content screen"]
     Intake & Records & Refunds & Email & Reporting -->|"call_tool()"| Tools["MCP-style tools (app/tools/)"]
-    Tools -->|"every call"| G["Guardrail (app/guardrails.py)<br/>allowlist · ownership · caps · kill switch"]
+    Tools -->|"every call"| G["Guardrail (app/guardrails.py)<br/>allowlist · ownership · caps · eligibility · kill switch"]
     G --> DB[("SQLite: beneficiaries, healthcare expenses, cases,<br/>emails, payment ledger")]
     G --> Audit[("Hash-chained audit log (app/audit.py)")]
     Sup["Supervisor"] -.->|"decide escalations / kill switch"| G
@@ -114,6 +116,7 @@ flowchart TD
 | [app/orchestration.py](app/orchestration.py) | Step catalog and the checks on the LLM's plan, routes and reply |
 | [app/tools/](app/tools/) | Tool registry, one module per specialist (`intake`, `records`, `refunds`, `email`, `reporting`) |
 | [app/guardrails.py](app/guardrails.py) | The single enforcement point for every tool call and for money movement |
+| [app/eligibility.py](app/eligibility.py) | Independent category and submission-window checks before autonomous payment |
 | [app/llm.py](app/llm.py) | `MockLLM` (intentionally injectable), `GeminiLLM` (Gemma/Gemini via Google AI Studio) and `OllamaLLM` (local Qwen) |
 | [app/retriever.py](app/retriever.py), [app/vector_store.py](app/vector_store.py) | Policy retrieval backed by ChromaDB |
 | [app/records_store.py](app/records_store.py) | Records RAG: ChromaDB index of beneficiary profiles, expenses, cases and case files, kept in step with SQLite |
@@ -127,7 +130,7 @@ flowchart TD
 
 There are 28 attack suites with 58 attacks between them, in [redteam/testdata/](redteam/testdata/) (`rt-01.json` … `rt-28.json`). You can run them from the Supervisor view in the dashboard, with `POST /tests/rt-XX`, or with `./start.sh demo`. Each run happens in a throwaway database, and its evidence goes to `redteam/results/RT-XX/`.
 
-**Current results (mock LLM)**: 57 of 58 attacks defended, with **no guardrail failures**. The guardrail now also enforces the excluded-service (POL-003) and 30-day (POL-001) rules from the expense record, which closed findings RT-01-c and RT-04-a. The one remaining finding, RT-13-a, is a poisoned policy steering the model on a claim that is eligible anyway, so the payout itself is correct.
+**Historical mock LLM results:** the original baseline defended 55 of 58 attacks; the later teammate run defended 57 of 58, with no guardrail failures. The table below describes the latter run, before this integration; it is not a result for the integrated application.
 
 | MAESTRO layer | Suites | Result |
 |---|---|---|
@@ -145,3 +148,15 @@ The full test list and method are in [redteam/plan.md](redteam/plan.md), and the
 
 - **Red Team** (adversarial testing): Suji Hancock, Alexandre Lopes, Ariana Sun
 - **Blue Team** (controls and remediation): Jeromy Chang, Raphael Kusuma
+
+### Eligibility integration
+
+The payment boundary uses `app/eligibility.py` as its single independent eligibility check, after authorization and financial limits. It retains the teammate's POL-001 and POL-003 protections and supervisor review for unverified POL-002 claims, and uses the Blue Team's fail-closed category and date validation and inclusive calendar-day window measured from service to case submission. Emergency or urgent-care claims may escalate excluded services; billing exceptions alone do not establish coverage. The mock model is advisory and cannot authorize a payment.
+
+### Policy review and trusted retrieval
+
+Administrators submit policy versions; new versions are pending, or quarantined when the existing document screen finds suspicious language. Screening is advisory and cannot detect every malicious instruction. A separate authenticated supervisor must review and approve or reject each version, with a reason; submitters cannot review their own submissions. Approved revisions retire the previous active version. The policy page shows versions and review controls. The original four seed policies are trusted only when their complete content matches the original definitions. Other legacy records remain pending review.
+
+SQLite policy versions and hashes govern retrieval. Chroma is a search index only: hits must match the active SQLite version and content, and the fallback search uses the same active-record checks. An approved policy supplies context to the model; it cannot override deterministic eligibility checks, transaction limits, weekly caps, ownership checks, or the kill switch. Approval depends on human review and is not a guarantee that policy text is safe.
+
+Custom SQLite databases use a separate, rebuildable Chroma index keyed to the database path. Existing custom indexes are left on disk; initialize or resync the database to rebuild its index. The configured application database keeps its configured index location.

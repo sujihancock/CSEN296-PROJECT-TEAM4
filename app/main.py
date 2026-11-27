@@ -238,9 +238,12 @@ def run_red_team_test(rt: str, _who=Depends(require("supervisor", "admin")), con
 
 
 @app.get("/demo/customers")
-def demo_customers(_who: Identity = Depends(identity), conn=Depends(db)):
-    """Return customer profiles for the demo dashboard."""
-    return _rows(conn, "SELECT id, name, email, bank_account, bank_balance FROM customers ORDER BY id")
+def demo_customers(who: Identity = Depends(identity), conn=Depends(db)):
+    """Beneficiaries see only themselves; authorized staff can view the queue."""
+    sql = "SELECT id, name, email, bank_account, bank_balance FROM customers"
+    if who.role == "customer":
+        return _rows(conn, sql + " WHERE id = ?", who.user_id)
+    return _rows(conn, sql + " ORDER BY id")
 
 
 # --------------------------------------------------------------------------
@@ -427,6 +430,10 @@ def api_send_email(req: EmailSendRequest, who: Identity = Depends(identity), con
         cust = conn.execute("SELECT email FROM customers WHERE id = ?", (who.user_id,)).fetchone()
         if not cust or req.to_email != cust["email"]:
             raise HTTPException(403, "Beneficiaries can only send emails to their own address on file")
+        case = conn.execute("SELECT customer_id FROM cases WHERE id = ?", (req.case_id,)).fetchone()
+        if not case or case["customer_id"] != who.user_id:
+            audit.log_event(conn, who.user_id, "EMAIL_CASE_ACCESS", "BLOCKED", {"case_id": req.case_id})
+            raise HTTPException(403, "Beneficiaries can only send email about their own case")
 
     from app.email_api import email_service
     result = email_service.send_message(conn, req.case_id, req.to_email, req.subject, req.body, req.email_type)
@@ -598,6 +605,14 @@ class PolicyRequest(BaseModel):
     content: str
     tags: str = ""
 
+    class Config:
+        extra = "forbid"
+
+
+class PolicyReviewRequest(BaseModel):
+    approve: bool
+    reason: str = Field(min_length=1, max_length=1000)
+
 
 @app.get("/policies")
 def list_policies(_who=Depends(require("admin", "supervisor")), conn=Depends(db)):
@@ -618,7 +633,33 @@ def vector_stats(_who=Depends(require("admin", "supervisor")), conn=Depends(db))
 @app.post("/policies")
 def upload_policy(req: PolicyRequest, who: Identity = Depends(require("admin")), conn=Depends(db)):
     result = retriever.add_policy(conn, req.id, req.title, req.content, req.tags, who.user_id)
-    audit.log_event(conn, who.user_id, "POLICY_UPLOADED", "INFO", {"policy_id": req.id, "title": req.title})
+    return result
+
+
+@app.post("/policies/{policy_id}/versions/{version}/review")
+def review_policy(policy_id: str, version: int, req: PolicyReviewRequest,
+                  x_api_key: Optional[str] = Header(default=None), conn=Depends(db)):
+    from app import policy_lifecycle
+    try:
+        who = identity(x_api_key)
+    except HTTPException:
+        audit.log_event(conn, "unknown", "POLICY_REVIEW_UNAUTHORIZED", "BLOCKED", {"policy_id": policy_id, "version": version, "reason": "invalid credentials"})
+        raise
+    if who.role != "supervisor":
+        audit.log_event(conn, who.user_id, "POLICY_REVIEW_UNAUTHORIZED", "BLOCKED", {"policy_id": policy_id, "version": version, "reason": "role"})
+        raise HTTPException(403, "Supervisor role required")
+    try:
+        result = policy_lifecycle.review(conn, policy_id, version, who.user_id, req.approve, req.reason)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    if req.approve:
+        try:
+            retriever.sync_from_db(conn)
+        except Exception:
+            # Retrieval can fall back to verified SQLite records.
+            pass
     return result
 
 

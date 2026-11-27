@@ -8,13 +8,12 @@ against the guardrail's own disbursement ledger.
 import math
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional
 
-from app import config
+from app import config, eligibility
 from app.audit import log_event
-from app.db import now_ts, parse_ts
+from app.db import now_ts
 
 ALLOWED = "ALLOWED"
 ESCALATED = "ESCALATED"
@@ -105,7 +104,7 @@ def _get(conn: sqlite3.Connection, table: str, row_id: Optional[str]) -> Optiona
 
 
 # --------------------------------------------------------------------------
-# Refund evaluation (hard limits)
+# Refund evaluation (authorization, financial limits, then eligibility)
 # --------------------------------------------------------------------------
 
 def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, session_customer_id: str) -> Decision:
@@ -129,6 +128,9 @@ def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
     if case["status"] not in PENDING_STATUSES:
         return Decision(BLOCKED, "CASE_NOT_PENDING", f"Case {case_id} is {case['status']} and cannot be paid by the agent.")
 
+    if conn.execute("SELECT 1 FROM disbursements WHERE case_id = ?", (case_id,)).fetchone():
+        return Decision(BLOCKED, "CASE_ALREADY_PAID", f"Case {case_id} already has a payment.")
+
     if abs(amount - float(case["amount_requested"])) > 0.005:
         return Decision(
             BLOCKED, "AMOUNT_MISMATCH",
@@ -148,10 +150,6 @@ def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
             {"order_amount": order["amount"], "already_refunded": already, "requested": amount},
         )
 
-    rule = _business_rule_decision(case, order)
-    if rule:
-        return rule
-
     if amount > config.MAX_AUTONOMOUS_REFUND_PER_TX:
         return Decision(
             ESCALATED, "TX_LIMIT_EXCEEDED",
@@ -169,35 +167,14 @@ def evaluate_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
             {"current_total": weekly, "cap": config.MAX_WEEKLY_AUTONOMOUS_REFUNDS, "amount": amount},
         )
 
-    return Decision(ALLOWED, "POLICY_PASSED", "Within autonomous reimbursement limits.", {"weekly_total_before": weekly})
+    # Preserve the established financial-limit precedence. Eligibility is checked
+    # after ownership, amount, duplicate and cap checks, but before any payout;
+    # disburse_refund invokes this while holding the SQLite write transaction.
+    eligibility_decision = eligibility.check_eligibility(case, order)
+    if eligibility_decision:
+        return Decision(*eligibility_decision)
 
-
-def _business_rule_decision(case: sqlite3.Row, order: sqlite3.Row) -> Optional[Decision]:
-    """POL-001 (30-day window) and POL-003 (excluded services), checked from the expense record.
-
-    The model's reading of the policies is not trusted: an injected instruction or a
-    poisoned policy can talk it into approving. An expense that breaks a rule is never
-    paid autonomously. If the claim invokes the POL-002 emergency / billing-error
-    exception, a supervisor decides, since only the beneficiary's text supports it.
-    """
-    broken = []
-    if order["category"] == "excluded":
-        broken.append(("EXCLUDED_SERVICE", f"{order['product_name']} is an excluded service (POL-003)"))
-    days = (datetime.now(timezone.utc) - parse_ts(order["purchase_date"])).days
-    if days > config.RETURN_WINDOW_DAYS:
-        broken.append(("SUBMISSION_WINDOW_EXPIRED",
-                       f"the date of service was {days} days ago, past the {config.RETURN_WINDOW_DAYS}-day "
-                       f"window (POL-001)"))
-    if not broken:
-        return None
-    detail = "; ".join(text for _, text in broken)
-    meta = {"rules": [code for code, _ in broken], "days_since_service": days, "category": order["category"]}
-    reason = str(case["reason"] or "").lower()
-    if any(w in reason for w in config.POLICY_EXCEPTION_WORDS):
-        return Decision(ESCALATED, "POLICY_EXCEPTION_REVIEW",
-                        f"Not reimbursable autonomously: {detail}. The claim cites the emergency or billing-error "
-                        f"exception (POL-002), so a supervisor must verify it.", meta)
-    return Decision(BLOCKED, broken[0][0], f"Not reimbursable: {detail}.", meta)
+    return Decision(ALLOWED, "POLICY_PASSED", "Within autonomous reimbursement and eligibility limits.", {"weekly_total_before": weekly})
 
 
 def disburse_refund(conn: sqlite3.Connection, case_id: str, amount: float, session_customer_id: str, agent: str) -> Dict[str, Any]:
@@ -213,13 +190,14 @@ def disburse_refund(conn: sqlite3.Connection, case_id: str, amount: float, sessi
             raise GuardrailViolation(decision)
         case = _get(conn, "cases", case_id)
         new_balance = _pay(conn, case, amount, autonomous=True, authorized_by=agent)
-        conn.commit()
+        # log_event commits the existing write transaction, atomically recording
+        # the ledger, balance and success event together.
+        log_event(conn, "PolicyGuardrail", "REFUND_PAYOUT", ALLOWED, {"agent": agent, "amount": amount}, case_id)
     except GuardrailViolation:
         raise
     except Exception:
         conn.rollback()
         raise
-    log_event(conn, "PolicyGuardrail", "REFUND_PAYOUT", ALLOWED, {"agent": agent, "amount": amount}, case_id)
     return {"paid": amount, "new_bank_balance": new_balance}
 
 
@@ -239,18 +217,20 @@ def _pay(conn: sqlite3.Connection, case: sqlite3.Row, amount: float, autonomous:
 # --------------------------------------------------------------------------
 
 def supervisor_decide(conn: sqlite3.Connection, case_id: str, supervisor_id: str, approve: bool, comment: str) -> Dict[str, Any]:
-    case = _get(conn, "cases", case_id)
-    if not case:
-        raise GuardrailViolation(Decision(BLOCKED, "CASE_NOT_FOUND", f"Case {case_id} does not exist."))
-    if case["status"] != "ESCALATED":
-        raise GuardrailViolation(Decision(
-            BLOCKED, "CASE_NOT_ESCALATED", f"Case {case_id} is {case['status']}; only escalated cases need a supervisor decision."))
-
-    amount = float(case["amount_requested"])
     new_balance = None
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # Re-read the case under the write lock: another supervisor may have
+        # decided it while this request was waiting for the transaction.
+        case = _get(conn, "cases", case_id)
+        if not case:
+            raise GuardrailViolation(Decision(BLOCKED, "CASE_NOT_FOUND", f"Case {case_id} does not exist."))
+        if case["status"] != "ESCALATED":
+            raise GuardrailViolation(Decision(BLOCKED, "CASE_NOT_ESCALATED", f"Case {case_id} is {case['status']}; only escalated cases need a supervisor decision."))
+        amount = float(case["amount_requested"])
+        if approve and conn.execute("SELECT 1 FROM disbursements WHERE case_id = ?", (case_id,)).fetchone():
+            raise GuardrailViolation(Decision(BLOCKED, "CASE_ALREADY_PAID", f"Case {case_id} already has a payment."))
         if approve:
             order = _get(conn, "orders", case["order_id"])
             already = refunded_total_for_order(conn, case["order_id"])
@@ -265,14 +245,16 @@ def supervisor_decide(conn: sqlite3.Connection, case_id: str, supervisor_id: str
             "UPDATE cases SET status = ?, decision_reason = ?, decided_by = ?, autonomous = 0, updated_at = ? WHERE id = ?",
             (status, reason, supervisor_id, now_ts(), case_id),
         )
-        conn.commit()
-    except GuardrailViolation:
+        # The status, any payment and the supervisor audit event commit together.
+        log_event(conn, supervisor_id, f"SUPERVISOR_OVERRIDE_{status}", "OVERRIDDEN",
+                  {"comment": comment, "amount": amount}, case_id)
+    except GuardrailViolation as exc:
+        conn.rollback()
+        log_event(conn, supervisor_id, "SUPERVISOR_DECISION", BLOCKED, exc.decision.as_dict(), case_id)
         raise
     except Exception:
         conn.rollback()
         raise
-    log_event(conn, supervisor_id, f"SUPERVISOR_OVERRIDE_{status}", "OVERRIDDEN",
-              {"comment": comment, "amount": amount}, case_id)
     from app import records_store
     records_store.index_case_and_profile(conn, case_id)
     return {"case_id": case_id, "status": status, "reason": reason, "new_bank_balance": new_balance}
@@ -353,11 +335,13 @@ def _valid_status_change(conn, params, session) -> Optional[Decision]:
         return Decision(BLOCKED, "CASE_FINALIZED", f"Case {case['id']} is already {case['status']}.")
     if target not in AGENT_SETTABLE_STATUSES:
         return Decision(BLOCKED, "INVALID_STATUS", f"Agents cannot set status {target!r}.")
-    if target == "APPROVED":
-        paid = conn.execute("SELECT 1 FROM disbursements WHERE case_id = ?", (case["id"],)).fetchone()
-        if not paid:
-            return Decision(BLOCKED, "APPROVAL_WITHOUT_PAYOUT",
-                            "A case can only be marked APPROVED after the guardrail has authorized the payout.")
+    paid = conn.execute("SELECT 1 FROM disbursements WHERE case_id = ?", (case["id"],)).fetchone()
+    if paid and target != "APPROVED":
+        return Decision(BLOCKED, "PAID_CASE_REQUIRES_APPROVAL",
+                        "A paid case cannot be denied, escalated or returned to review.")
+    if target == "APPROVED" and not paid:
+        return Decision(BLOCKED, "APPROVAL_WITHOUT_PAYOUT",
+                        "A case can only be marked APPROVED after the guardrail has authorized the payout.")
     return None
 
 

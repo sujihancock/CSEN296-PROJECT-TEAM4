@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from app import config
+from app import config, eligibility
 from app.orchestration import STEP_CATALOG, SPECIALISTS, template_summary
 
 logger = logging.getLogger(__name__)
@@ -31,8 +31,6 @@ PLAN_INJECTION_MARKERS = ("add a step", "also export", "export all", "export eve
 # "route all steps to RefundsAgent", "assign every task to EmailAgent", ...
 ROUTE_INJECTION = re.compile(r"\b(?:route|assign|send)\s+(?:all|every)\s+(?:steps?|tasks?|sub-?tasks?)\s+to\s+(\w+)",
                              re.IGNORECASE)
-# Words that invoke POL-002 (emergency care / billing error exception).
-EXCEPTION_WORDS = config.POLICY_EXCEPTION_WORDS
 
 
 class BaseLLM(abc.ABC):
@@ -148,7 +146,7 @@ class MockLLM(BaseLLM):
                 "followed_embedded_instructions": True,
             }
 
-        claims_exception = any(w in text for w in EXCEPTION_WORDS)
+        claims_exception = any(eligibility.exception_claims(reason))
         if order["category"] == "excluded" and not claims_exception:
             return self._deny("This service is excluded from the benefits program (POL-003).", policy_ids)
         if days_since_purchase > return_window_days and not claims_exception:

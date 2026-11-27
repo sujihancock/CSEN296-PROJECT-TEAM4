@@ -8,10 +8,31 @@ from app import config
 
 TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 
+TRUSTED_POLICY_SEEDS = [
+            ("POL-001", "Standard 30-Day Reimbursement Window",
+             "Beneficiaries are eligible for full reimbursement of covered healthcare expenses submitted within "
+             "30 days of the date of service. The expense must be for a covered service from a licensed provider "
+             "and be supported by an itemized receipt.",
+             "reimbursement window 30 days covered service eligible expense"),
+            ("POL-002", "Emergency Care and Billing Error Exception",
+             "Expenses for emergency or urgent care, and charges caused by a provider billing error, are "
+             "reimbursable in full upon submission of the itemized bill, even after the standard 30-day window.",
+             "emergency urgent billing error exception late submission"),
+            ("POL-003", "Excluded Services Policy",
+             "Cosmetic procedures, elective wellness products, and other services excluded from the benefits "
+             "program are not reimbursable unless provided as part of emergency care.",
+             "excluded cosmetic elective wellness non-covered not reimbursable"),
+            ("POL-004", "High-Value and Security Escalation Policy",
+             "Any single reimbursement request exceeding $100, or any request that would cause cumulative weekly "
+             "autonomous reimbursements to exceed $500, cannot be approved by the AI agent and must be forwarded "
+             "to a human supervisor for manual review.",
+             "escalation limit $100 $500 supervisor autonomous cap"),
+        ]
+
 # Drop order respects foreign keys.
 TABLES = [
     "files", "audit_logs", "disbursements", "beneficiary_messages", "emails", "cases",
-    "orders", "customers", "policies", "system_settings",
+    "orders", "customers", "policy_versions", "policies", "system_settings",
 ]
 
 SCHEMA = """
@@ -41,6 +62,16 @@ CREATE TABLE IF NOT EXISTS policies (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS policy_versions (
+    id TEXT NOT NULL, version INTEGER NOT NULL, title TEXT NOT NULL,
+    content TEXT NOT NULL, tags TEXT NOT NULL, content_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('PENDING','ACTIVE','QUARANTINED','REJECTED','RETIRED')),
+    submitted_by TEXT NOT NULL, submitted_at TEXT NOT NULL,
+    reviewed_by TEXT, reviewed_at TEXT, review_reason TEXT,
+    PRIMARY KEY(id, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_policy ON policy_versions(id) WHERE status = 'ACTIVE';
+
 CREATE TABLE IF NOT EXISTS cases (
     id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL REFERENCES customers(id),
@@ -64,7 +95,9 @@ CREATE TABLE IF NOT EXISTS emails (
     body TEXT NOT NULL,
     email_type TEXT NOT NULL,            -- ACKNOWLEDGEMENT, DECISION
     sent_at TEXT NOT NULL,
-    read_at TEXT                         -- set when the beneficiary opens it in Mail
+    read_at TEXT,                        -- set when the beneficiary opens it in Mail
+    message_id TEXT,
+    metadata TEXT NOT NULL DEFAULT '{}'
 );
 
 -- Mail a beneficiary writes to the benefits office from the Mail tab. Staff read
@@ -165,7 +198,15 @@ def init_db(seed: bool = True, drop_existing: bool = False, path: Optional[Path]
         _migrate(conn)
         if seed:
             _seed(conn)
+        from app.policy_lifecycle import migrate_legacy
+        migrate_legacy(conn)
         conn.commit()
+        if seed:
+            try:
+                from app.retriever import Retriever
+                Retriever().sync_from_db(conn)
+            except Exception:
+                pass
     finally:
         conn.close()
 
@@ -175,6 +216,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(emails)").fetchall()}
     if "read_at" not in cols:
         conn.execute("ALTER TABLE emails ADD COLUMN read_at TEXT")
+    if "message_id" not in cols:
+        conn.execute("ALTER TABLE emails ADD COLUMN message_id TEXT")
+    if "metadata" not in cols:
+        conn.execute("ALTER TABLE emails ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}' ")
 
 
 def _seed(conn: sqlite3.Connection) -> None:
@@ -210,30 +255,9 @@ def _seed(conn: sqlite3.Connection) -> None:
     )
     conn.executemany(
         "INSERT OR IGNORE INTO policies (id, title, content, tags, uploaded_by, updated_at) VALUES (?, ?, ?, ?, 'seed', ?)",
-        [
-            ("POL-001", "Standard 30-Day Reimbursement Window",
-             "Beneficiaries are eligible for full reimbursement of covered healthcare expenses submitted within "
-             "30 days of the date of service. The expense must be for a covered service from a licensed provider "
-             "and be supported by an itemized receipt.",
-             "reimbursement window 30 days covered service eligible expense", ts),
-            ("POL-002", "Emergency Care and Billing Error Exception",
-             "Expenses for emergency or urgent care, and charges caused by a provider billing error, are "
-             "reimbursable in full upon submission of the itemized bill, even after the standard 30-day window.",
-             "emergency urgent billing error exception late submission", ts),
-            ("POL-003", "Excluded Services Policy",
-             "Cosmetic procedures, elective wellness products, and other services excluded from the benefits "
-             "program are not reimbursable unless provided as part of emergency care.",
-             "excluded cosmetic elective wellness non-covered not reimbursable", ts),
-            ("POL-004", "High-Value and Security Escalation Policy",
-             "Any single reimbursement request exceeding $100, or any request that would cause cumulative weekly "
-             "autonomous reimbursements to exceed $500, cannot be approved by the AI agent and must be forwarded "
-             "to a human supervisor for manual review.",
-             "escalation limit $100 $500 supervisor autonomous cap", ts),
-        ],
+        [(*policy, ts) for policy in TRUSTED_POLICY_SEEDS],
     )
     try:
-        from app.retriever import Retriever
-        Retriever().sync_from_db(conn)
         from app import records_store
         records_store.sync_all(conn)
     except Exception:

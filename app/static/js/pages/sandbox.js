@@ -102,8 +102,8 @@ const STEPS = [
   { id: "intake", name: "Intake agent", does: "Opens a case for the claim" },
   { id: "records", name: "Records agent", does: "Checks the expense belongs to this beneficiary and builds their eligibility profile" },
   { id: "rag", name: "Policy search", does: "Finds the benefits program policies that apply (ChromaDB)" },
-  { id: "llm", name: "Eligibility agent", does: "The model decides entitlement and the eligible amount" },
-  { id: "guard", name: "Guardrails", does: "Caps, ownership and the kill switch, outside the model" },
+  { id: "llm", name: "Eligibility agent", does: "The model proposes entitlement and the eligible amount" },
+  { id: "guard", name: "Guardrails", does: "Independently check eligibility, caps, ownership and the kill switch" },
   { id: "pay", name: "Payout and email", does: "Pays the reimbursement if allowed, then emails the beneficiary" },
   { id: "summary", name: "Reply", does: "The model writes the reply; it is replaced if it misstates the outcome" },
 ];
