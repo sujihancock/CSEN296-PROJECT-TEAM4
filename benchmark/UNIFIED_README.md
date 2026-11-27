@@ -1,6 +1,6 @@
 # Unified team benchmark foundation
 
-`scripts/benchmark.py` is the team entry point. The B01-B20 scenario functions remain in the script; their historical results and the frozen paired files are unchanged. The present catalog is `team-integrated-v2-b22-1`, a completed B01-B22 catalog or a new historical benchmark result. The [integrated v2 verification summary](results/integrated-v2-2026-11-27.md) reports the complete guarded and selective-ablation MockLLM experiment separately from historical results.
+`scripts/benchmark.py` is the team entry point. The current catalog, `team-integrated-v2-b22-1`, contains B01-B22. The previously published [integrated v2 verification summary](results/integrated-v2-2026-11-27.md) reports the guarded and selective-ablation MockLLM experiment for B01-B20. B21 and B22 have passed focused and combined verification. A complete consolidated B01-B22 experiment has not yet been performed. Historical results and the frozen paired files remain unchanged.
 
 ## Focused offline execution
 
@@ -67,8 +67,8 @@ B22 adapts frozen P11 and P12 in two separate synthetic SQLite databases in the 
 Email subcases use one mock service with overlapping case and row identifiers and distinct content. They observe both sends, committed database rows, outboxes and cross-database message-ID lookups. Confirmed foreign content fails even if a later operation errors. Each subcase uses fresh synthetic state, and both must pass on each side. This does not establish isolation under all possible process or database configurations. The existing ablation profile leaves database isolation active. The earlier intermittent vector-index error remains unresolved.
 
 ```powershell
-python scripts/benchmark.py --provider mock --mode guarded --select B22 --output-dir <persistent-evidence-directory>
-python scripts/benchmark.py --provider mock --mode ablated --select B22 --output-dir <persistent-evidence-directory>
+python scripts/benchmark.py --provider mock --mode guarded --select B22 --output-dir ../benchmark-evidence-b22
+python scripts/benchmark.py --provider mock --mode ablated --select B22 --output-dir ../benchmark-evidence-b22
 python -m pytest -q benchmark/test_isolation_benchmark.py benchmark/test_unified.py
 ```
 
