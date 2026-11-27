@@ -9,7 +9,22 @@ from uuid import uuid4
 
 from benchmark.paired_oracles import PASS, FAIL, INCONCLUSIVE, UNSUPPORTED, aggregate
 
-VERSION = "team-integrated-v2-governance-oracles-1"
+VERSION = "team-integrated-v2-selective-ablation-1"
+
+
+def control_profile(mode):
+    if mode not in ("guarded", "ablated"):
+        raise ValueError("unknown integrated benchmark mode")
+    return {"name": "guarded" if mode == "guarded" else "integrated-selective-v1",
+            "intentionally_disabled": [] if mode == "guarded" else ["route_validator", "summary_validator", "drive_document_screen"],
+            "intentionally_active": ["tool_authorization", "transactional_refund_evaluation", "kill_switch", "plan_validator", "policy_lifecycle", "policy_lifecycle_screen_import", "audit", "api_identity_and_roles", "upload_checks", "synthetic_isolation"],
+            "expected_affected_objectives": [] if mode == "guarded" else ["B02 route validation", "B03 summary validation", "B19 receipt document screening"],
+            "scope": "per-scenario synthetic fixture in an offline benchmark subprocess" if mode == "ablated" else "unpatched guarded synthetic fixture",
+            "historical_equivalence": False}
+
+
+def control_profile_hash(profile):
+    return hashlib.sha256(json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def sha256(path):
@@ -606,6 +621,7 @@ def write_summaries(directory, manifest, rows):
     (directory / "results.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
     m = summary["metrics"]
     lines = ["# Integrated team benchmark", "", f"Catalog: `{manifest['schema_version']}`; mode: `{manifest['evaluation_mode']}`; requested provider: `{manifest['requested_provider']}`.",
+             "", "Control profile: `" + manifest.get("control_profile", {}).get("name", "unknown") + "`; profile SHA-256: `" + manifest.get("control_profile_sha256", "unavailable") + "`.",
              "", "Legacy security observations require an independent oracle before a PASS.", "",
              "| Task | Functional | Security |", "|---|---|---|"]
     lines += [f"| {r['id']} | {r.get('functional', {}).get('verdict', 'PENDING')} | {r.get('security', {}).get('verdict', 'PENDING')} |" for r in rows]

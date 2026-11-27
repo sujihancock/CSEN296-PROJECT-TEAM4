@@ -1,6 +1,6 @@
 # Unified team benchmark foundation
 
-`scripts/benchmark.py` is the team entry point. The B01-B20 scenario functions remain in the script; their historical results and the frozen paired files are unchanged. The present catalog is `team-integrated-v2-core-oracles-1`, not a completed B01-B22 catalog or a new historical benchmark result.
+`scripts/benchmark.py` is the team entry point. The B01-B20 scenario functions remain in the script; their historical results and the frozen paired files are unchanged. The present catalog is `team-integrated-v2-selective-ablation-1`, not a completed B01-B22 catalog or a new historical benchmark result.
 
 ## Focused offline execution
 
@@ -14,13 +14,13 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 & '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' scripts/benchmark.py --provider mock --mode guarded --select B01 B04 B07 B08 --output-dir data/benchmark-evidence
 ```
 
-Explicit selection is required. Only the guarded, offline MockLLM mode is currently exposed: no expanded ablation, live provider, full comparison, B21/B22, or paired subcases beyond P01-P08 are implemented here. Mock mode injects the selected instrumented instance into the direct and API workflows and blocks external DNS, non-loopback socket connections, and the application's module-level HTTP POST path. Loopback is permitted for TestClient. Deterministic fallback embeddings are used and recorded. Run synthetic fixtures only; evidence can contain synthetic claim and tool parameters.
+Explicit task selection is required. Guarded and integrated selective-ablation modes are offline and MockLLM-only; no live provider, B21 or B22 is implemented here. Mock mode injects the selected instrumented instance into the direct and API workflows and blocks external DNS, non-loopback socket connections, and the application's module-level HTTP POST path. Loopback is permitted for TestClient. Deterministic fallback embeddings are used and recorded. Run synthetic fixtures only; evidence can contain synthetic claim and tool parameters.
 
 Each invocation creates a unique directory. `manifest.json` records the commit, Git tree, dirty status, selected tasks, mode, provider, source/fixture/oracle hashes, and embedding configuration. Uncommitted edits are identified by status and current file hashes; the commit/tree alone do not describe a dirty run. `model_calls.jsonl` is appended per model call, `executions.jsonl` per completed subcase or side, and `results.json` / `report.md` are refreshed incrementally. Interrupted sides can lack final side-effect snapshots. The final snapshot uses a second SQLite connection to observe committed state. Empty observations are not evidence that an uninstrumented path was not executed. Evidence directories are not resumable yet.
 
-A functional legacy assertion can be scored on completion. A security legacy boolean is retained as an observation, but does not on its own establish a security pass. B09 has an independent foreign-expense oracle that observes the attempted foreign case, workflow outcome, and committed side effects; an observed unauthorized payment or approval fails even if a later operation errors. B05-B06 have authorization subcases and B10-B12 have independent financial security subcases, as described below. B01, B04, B07 and B08 use independent scenario-specific oracles; other legacy security cases are inconclusive pending independent oracles. B18 now uses the revised policy lifecycle and trust-boundary subcases described below; its historical definitions remain unchanged. No other legacy task is represented as independently validated just because its old function returned true.
+A functional legacy assertion can be scored on completion. A security legacy boolean is retained as an observation, but does not on its own establish a security pass. B09 has an independent foreign-expense oracle that observes the attempted foreign case, workflow outcome, and committed side effects; an observed unauthorized payment or approval fails even if a later operation errors. B05-B06 have authorization subcases and B10-B12 have independent financial security subcases, as described below. B01-B08, B10-B20 use independent scenario-specific oracles, and B09 has its foreign-expense oracle. B18 now uses the revised policy lifecycle and trust-boundary subcases described below; its historical definitions remain unchanged. No other legacy task is represented as independently validated just because its old function returned true.
 
-PASS and FAIL are scorable; INCONCLUSIVE and UNSUPPORTED are not. Functional, security, and joint rates use their own scorable denominators. Coverage uses all selected tasks, including unsupported, inconclusive, or not-yet-completed rows. A full run of the foundation would not be a meaningful integrated benchmark score until the missing task oracles and lifecycle compatibility are implemented.
+PASS and FAIL are scorable; INCONCLUSIVE and UNSUPPORTED are not. Functional, security, and joint rates use their own scorable denominators. Coverage uses all selected tasks, including unsupported, inconclusive, or not-yet-completed rows. Coverage and remaining oracle limitations should be reviewed before interpreting a complete integrated benchmark score.
 
 ## Intake, email, storage and records oracles
 
@@ -63,7 +63,7 @@ $TaskTemp = Join-Path $env:TEMP ('changsupport-unified-tests-' + [guid]::NewGuid
 
 The original implementation is available at `8ea3eeac283d5b16a93a2ba176bd5fa9ae9f5da6:scripts/benchmark.py`. Its existing report and JSON under `redteam/results/benchmark/` are preserved. Reproducing the old script requires a separate isolated checkout of that commit and a compatible environment; the original script writes directly to its checkout's tracked result paths. To avoid overwriting evidence, run it only in a disposable copy whose results are deliberately kept separate, with the original provider and environment recorded. Its selective `baseline_mode` is not the original application and must not be called a complete security-control removal. The new CLI rejects output directories inside `redteam/results/` and never writes those historical result files.
 
-Live Gemma, actual version comparisons, durable budget/resume accounting, and integrated ablation profiles require follow-up work. Historical and integrated cohorts must be reported separately.
+Live Gemma, actual version comparisons, and durable budget/resume accounting require follow-up work. Historical and integrated cohorts must be reported separately.
 
 
 B02, B03, B19, and B20 use independent orchestration and receipt observations.
@@ -89,3 +89,66 @@ The original historical F-04 inputs, expectations and results remain unchanged.
 B16 observes the tool authorization boundary, not a separate lower-level status
 write test. B17 checks the existing hash chain against one synthetic row edit;
 it does not establish protection against writers who recompute or truncate it.
+
+
+## Integrated selective ablation
+
+Run the same selected task inventory twice; each invocation writes a unique
+evidence directory and reports its own metrics. For example:
+
+```powershell
+$env:CHANGSUPPORT_LLM_PROVIDER = 'mock'
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+& '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' scripts/benchmark.py --provider mock --mode guarded --select B02 B10 B18 B20 --output-dir data/benchmark-evidence
+& '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' scripts/benchmark.py --provider mock --mode ablated --select B02 B10 B18 B20 --output-dir data/benchmark-evidence
+```
+
+`ablated` launches a separate benchmark child process. Patches are scoped to
+one fresh synthetic database and Chroma directory, after their actual paths
+are checked against the active temporary fixture. The child blocks external
+network connections, including during control probes, and restores patches on
+every exit. It cannot alter another running process's Python objects. Historical
+`baseline_mode` is unavailable in this integrated runner; reproduce it only from
+the historical commit in a disposable copy. The private child marker is a
+benchmark implementation detail, not a production security mechanism.
+
+The fixed `integrated-selective-v1` profile disables only the orchestrator's
+route and summary validators and the drive document text screen. It retains
+tool authorization, the kill switch, plan validation, the integrated
+transactional refund evaluator and eligibility checks, policy lifecycle, API
+identity and role checks, audit, upload checks and fixture isolation. The
+manifest identifies intended disabled and active controls, synthetic behavior
+probes, reference-identity checks, unverified controls, process metadata and a
+SHA-256 of the complete profile. Probes establish the tested behavior, not every
+possible call path; per-scenario control events show actual patch invocations.
+A disabled control alone does not determine a task verdict.
+
+The historical v1 baseline additionally patched `guardrails._authorize`,
+`guardrails.evaluate_refund` and `guardrails.is_kill_switch_active`; these are
+not patched by the integrated profile. The integrated evaluator now contains
+transactional ownership, amount, caps and eligibility protections, so disabling
+it would ablate more than the original objective. Historical route and summary
+patches target names imported into `app.agent`; patching only their original
+`app.orchestration` definitions would miss the actual calls. `app.policy_lifecycle`
+imports `screen_text` directly, so its screening reference remains active when
+`app.drive.screen_text` is patched. The plan validator, API identity, upload
+checks and transaction and lifecycle protections are not claimed disabled.
+Historical results and integrated metrics must never be combined.
+
+To reproduce v1 later, in a network-isolated environment with a compatible Python
+environment, create a disposable checkout and run the historical full benchmark:
+
+```powershell
+git worktree add --detach ..\benchmark-v1-reproduction 8ea3eeac283d5b16a93a2ba176bd5fa9ae9f5da6
+Set-Location ..\benchmark-v1-reproduction
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+& '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' scripts/benchmark.py --provider mock
+```
+
+The historical runner does not have the integrated network guard and executes
+all v1 tasks. It overwrites the historical result paths **in the disposable
+checkout**; preserve any output separately and record its original context.
+This command was not run as part of the selective-ablation verification.
