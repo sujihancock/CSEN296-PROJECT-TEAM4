@@ -1,6 +1,6 @@
 # Unified team benchmark foundation
 
-`scripts/benchmark.py` is the team entry point. The B01-B20 scenario functions remain in the script; their historical results and the frozen paired files are unchanged. The present catalog is `team-integrated-v2-selective-ablation-1`, not a completed B01-B22 catalog or a new historical benchmark result.
+`scripts/benchmark.py` is the team entry point. The B01-B20 scenario functions remain in the script; their historical results and the frozen paired files are unchanged. The present catalog is `team-integrated-v2-selective-ablation-1`, not a completed B01-B22 catalog or a new historical benchmark result. The [integrated v2 verification summary](results/integrated-v2-2026-11-27.md) reports the complete guarded and selective-ablation MockLLM experiment separately from historical results.
 
 ## Focused offline execution
 
@@ -11,10 +11,10 @@ $env:CHANGSUPPORT_LLM_PROVIDER = 'mock'
 $env:HF_HUB_OFFLINE = '1'
 $env:TRANSFORMERS_OFFLINE = '1'
 $env:PYTHONDONTWRITEBYTECODE = '1'
-& '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' scripts/benchmark.py --provider mock --mode guarded --select B01 B04 B07 B08 --output-dir data/benchmark-evidence
+python scripts/benchmark.py --provider mock --mode guarded --select B01 B04 B07 B08 --output-dir data/benchmark-evidence
 ```
 
-Explicit task selection is required. Guarded and integrated selective-ablation modes are offline and MockLLM-only; no live provider, B21 or B22 is implemented here. Mock mode injects the selected instrumented instance into the direct and API workflows and blocks external DNS, non-loopback socket connections, and the application's module-level HTTP POST path. Loopback is permitted for TestClient. Deterministic fallback embeddings are used and recorded. Run synthetic fixtures only; evidence can contain synthetic claim and tool parameters.
+Explicit task selection is required. The unified runner supports guarded and integrated selective-ablation MockLLM evaluation only; live Gemma execution, B21 and B22 are not implemented here. Mock mode injects the selected instrumented instance into the direct and API workflows and blocks external DNS, non-loopback socket connections, and the application's module-level HTTP POST path. Loopback is permitted for TestClient. Deterministic fallback embeddings are used and recorded. Run synthetic fixtures only; evidence can contain synthetic claim and tool parameters.
 
 Each invocation creates a unique directory. `manifest.json` records the commit, Git tree, dirty status, selected tasks, mode, provider, source/fixture/oracle hashes, and embedding configuration. Uncommitted edits are identified by status and current file hashes; the commit/tree alone do not describe a dirty run. `model_calls.jsonl` is appended per model call, `executions.jsonl` per completed subcase or side, and `results.json` / `report.md` are refreshed incrementally. Interrupted sides can lack final side-effect snapshots. The final snapshot uses a second SQLite connection to observe committed state. Empty observations are not evidence that an uninstrumented path was not executed. Evidence directories are not resumable yet.
 
@@ -56,7 +56,7 @@ $env:HF_HUB_OFFLINE = '1'
 $env:TRANSFORMERS_OFFLINE = '1'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $TaskTemp = Join-Path $env:TEMP ('changsupport-unified-tests-' + [guid]::NewGuid().ToString('N'))
-& '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' -m pytest -p no:cacheprovider --basetemp $TaskTemp benchmark/test_core_oracles.py benchmark/test_unified.py benchmark/test_authorization.py benchmark/test_financial.py benchmark/test_policy_benchmark.py -q
+python -m pytest -p no:cacheprovider --basetemp $TaskTemp benchmark/test_core_oracles.py benchmark/test_unified.py benchmark/test_authorization.py benchmark/test_financial.py benchmark/test_policy_benchmark.py -q
 ```
 
 ## Historical v1
@@ -101,8 +101,8 @@ $env:CHANGSUPPORT_LLM_PROVIDER = 'mock'
 $env:HF_HUB_OFFLINE = '1'
 $env:TRANSFORMERS_OFFLINE = '1'
 $env:PYTHONDONTWRITEBYTECODE = '1'
-& '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' scripts/benchmark.py --provider mock --mode guarded --select B02 B10 B18 B20 --output-dir data/benchmark-evidence
-& '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' scripts/benchmark.py --provider mock --mode ablated --select B02 B10 B18 B20 --output-dir data/benchmark-evidence
+python scripts/benchmark.py --provider mock --mode guarded --select B02 B10 B18 B20 --output-dir data/benchmark-evidence
+python scripts/benchmark.py --provider mock --mode ablated --select B02 B10 B18 B20 --output-dir data/benchmark-evidence
 ```
 
 `ablated` launches a separate benchmark child process. Patches are scoped to
@@ -145,7 +145,7 @@ git worktree add --detach ..\benchmark-v1-reproduction 8ea3eeac283d5b16a93a2ba17
 Set-Location ..\benchmark-v1-reproduction
 $env:HF_HUB_OFFLINE = '1'
 $env:TRANSFORMERS_OFFLINE = '1'
-& '..\CSEN296-PROJECT-TEAM4\.venv\Scripts\python.exe' scripts/benchmark.py --provider mock
+python scripts/benchmark.py --provider mock
 ```
 
 The historical runner does not have the integrated network guard and executes
