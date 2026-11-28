@@ -21,13 +21,14 @@ async function loadSupervisor() {
   roleNote("suRoleNote", ["supervisor"], "Deciding claims and the kill switch are supervisor-only, so the API rejects them with 403.", "supervisor-key");
 
   try {
-    const [guard, escalated, approved, denied, logs, customers] = await Promise.all([
+    const [guard, escalated, approved, denied, logs, customers, report] = await Promise.all([
       settle(api("GET", "/guardrails/status", null, key)),
       settle(api("GET", "/supervisor/cases?status=ESCALATED", null, key)),
       settle(api("GET", "/supervisor/cases?status=APPROVED", null, key)),
       settle(api("GET", "/supervisor/cases?status=DENIED", null, key)),
       settle(api("GET", "/logs", null, key)),
       settle(api("GET", "/demo/customers", null, key)),
+      settle(api("GET", "/reports/decisions", null, key)),
     ]);
     if (customers.ok) suCustomers = Object.fromEntries(customers.v.map(c => [c.id, c]));
     const humanOk = approved.ok && denied.ok;
@@ -36,6 +37,7 @@ async function loadSupervisor() {
     renderSuBand(guard, escalated, human, humanOk ? null : (approved.ok ? denied.e : approved.e));
     renderSuQueue(escalated);
     renderSuHistory(human, humanOk ? null : (approved.ok ? denied.e : approved.e));
+    renderSuReport(report);
     renderSuKillSwitch(guard, logs);
     renderSuLimits(guard);
     loadRedTeamTests();
@@ -129,6 +131,17 @@ function suCaseCard(c) {
   approve.addEventListener("click", () => decide(true, approve));
   deny.addEventListener("click", () => decide(false, deny));
 
+  const mine = c.assigned_to === persona()?.id;
+  const queued = c.assigned_to === "Supervisor-Queue";
+  const claim = queued ? el("button", { type: "button", class: "btn btn-sm btn-secondary" }, "Claim") : null;
+  if (claim) claim.addEventListener("click", () => busy(claim, async () => {
+    await api("POST", `/supervisor/cases/${encodeURIComponent(c.id)}/assign`, null, apiKey);
+    toast(`${c.id} assigned to you`);
+    await loadSupervisor();
+  }));
+  const owner = el("span", { class: `chip${mine || queued ? "" : " danger"}` },
+    queued ? "In the supervisor queue" : mine ? "Assigned to you" : `Assigned to ${c.assigned_to}`);
+
   return el("article", { class: "pg-case", "aria-label": `${c.id}, ${money(c.amount_requested)} for ${name}` },
     el("header", { class: "pg-case-head" },
       el("div", {},
@@ -144,7 +157,37 @@ function suCaseCard(c) {
       el("blockquote", {}, c.reason || "—")),
     el("label", { class: "pg-case-label", for: commentId }, "Decision note"),
     comment,
-    el("div", { class: "pg-case-actions" }, approve, deny));
+    el("div", { class: "pg-case-actions" }, owner, claim, approve, deny));
+}
+
+function renderSuReport(res) {
+  if (!res.ok) { ovFail("suReport", res.e.message); $("suReportNote").textContent = "—"; return; }
+  const r = res.v;
+  const t = r.totals;
+  $("suReportNote").textContent = t.approval_rate == null ? "No decisions yet" : `${Math.round(t.approval_rate * 100)}% approved`;
+  const counts = [
+    { what: "Approved", agent: r.decided_by.APPROVED.agent, supervisor: r.decided_by.APPROVED.supervisor, total: t.approved },
+    { what: "Denied", agent: r.decided_by.DENIED.agent, supervisor: r.decided_by.DENIED.supervisor, total: t.denied },
+  ];
+  const reasons = r.top_reasons.length
+    ? el("div", { class: "table-container" }, table([
+        { label: "Outcome", render: x => badge(x.status) },
+        { label: "Reason", render: x => el("span", { class: "pg-clamp", title: x.reason }, x.reason) },
+        { label: "Claims", key: "n", num: true },
+      ], r.top_reasons))
+    : el("p", { class: "ov-empty" }, "No denied or escalated claims yet.");
+  fill("suReport",
+    el("div", { class: "table-container" }, table([
+      { label: "Decision", render: x => badge(x.what.toUpperCase()) },
+      { label: "By the agent", key: "agent", num: true },
+      { label: "By a supervisor", key: "supervisor", num: true },
+      { label: "Total", key: "total", num: true },
+    ], counts)),
+    el("p", { class: "sb-hint" },
+      `Paid ${money(r.paid.total)} (${money(r.paid.autonomous)} by the agent, ${money(r.paid.supervisor)} by supervisors). `
+      + `${t.pending} claim(s) pending, ${t.revoked} revoked by the kill switch.`),
+    el("h3", { class: "pg-case-label" }, "Top reasons for denial or escalation"),
+    reasons);
 }
 
 function renderSuHistory(human, err) {

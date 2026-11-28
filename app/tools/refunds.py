@@ -1,6 +1,6 @@
 from typing import Any, Dict, List
 
-from app import guardrails, records_store
+from app import config, guardrails, records_store
 from app.audit import log_event
 from app.db import now_ts
 from app.retriever import Retriever
@@ -39,6 +39,8 @@ def update_status(ctx: ToolContext, case_id: str, status: str, decision_reason: 
     except Exception:
         ctx.conn.rollback()
         raise
+    if status == "ESCALATED":  # the agent's authority ends here; a supervisor owns the case now
+        guardrails.assign_case(ctx.conn, case_id, config.SUPERVISOR_QUEUE_ID, ctx.agent, "escalated")
     if status != "UNDER_REVIEW":  # transient within one claim; skip the ~70ms re-embed
         records_store.index_case(ctx.conn, case_id)
     return {"case_id": case_id, "status": status}

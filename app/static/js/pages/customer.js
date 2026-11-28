@@ -37,6 +37,7 @@ async function loadCustomer() {
     const me = customers.ok ? customers.v.find(c => c.id === acct?.id) : null;
 
     renderCuBand(me, orders, cases);
+    renderCuProfile(me);
     renderCuOrderSelect(orders);
     renderCuCases(cases);
     renderCuInbox(emails);
@@ -73,6 +74,14 @@ function renderCuBand(me, orders, cases) {
   ovCell("cuRefundedCell", "Reimbursed to date", money(total),
     approved.length ? `${approved.length} approved ${approved.length === 1 ? "claim" : "claims"}` : "No approved claims yet",
     { mono: true });
+}
+
+function renderCuProfile(me) {
+  const form = $("profileForm");
+  if (!form) return;
+  $("cuProfileName").value = me ? me.name : "";
+  $("cuProfileEmail").value = me ? me.email : "";
+  for (const elem of form.elements) elem.disabled = !me;
 }
 
 function renderCuOrderSelect(orders) {
@@ -309,6 +318,17 @@ $("refundForm").addEventListener("submit", (ev) => {
     $("reason").value = "";
     $("cuFiles").value = "";
     await Promise.all([loadCustomer(), loadHealth()]);
+  });
+});
+
+$("profileForm").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  busy($("cuProfileSave"), async () => {
+    const out = await api("PATCH", "/me/profile", {
+      name: $("cuProfileName").value, email: $("cuProfileEmail").value,
+    }, apiKey);
+    toast("Profile saved");
+    await loadCustomer();
   });
 });
 

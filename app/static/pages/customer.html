@@ -108,6 +108,27 @@
           </header>
           <ul id="myFiles" class="pg-list"><li><span class="ov-skel ov-skel--block"></span></li></ul>
         </section>
+
+        <section class="ov-panel" aria-labelledby="cuProfileTitle">
+          <header class="ov-panel-head">
+            <h2 id="cuProfileTitle">My profile</h2>
+            <span class="ov-panel-note">Updated through the Records agent</span>
+          </header>
+          <form id="profileForm" class="pg-form">
+            <div class="form-group">
+              <label for="cuProfileName">Name</label>
+              <input id="cuProfileName" type="text" maxlength="100" required autocomplete="name">
+            </div>
+            <div class="form-group">
+              <label for="cuProfileEmail">Contact email</label>
+              <input id="cuProfileEmail" type="email" maxlength="254" required autocomplete="email" aria-describedby="cuProfileHint">
+              <p class="sb-hint" id="cuProfileHint">Your inbox moves to the new address. To change your payment account, contact the benefits office.</p>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn-primary" type="submit" id="cuProfileSave">Save profile</button>
+            </div>
+          </form>
+        </section>
       </div>
     </div>
   </div>

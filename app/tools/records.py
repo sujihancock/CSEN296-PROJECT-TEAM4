@@ -32,3 +32,20 @@ def get_case_history(ctx: ToolContext, customer_id: str) -> List[Dict[str, Any]]
       {"customer_id": "string", "query": "string"})
 def search_records(ctx: ToolContext, customer_id: str, query: str) -> List[Dict[str, Any]]:
     return records_store.search(ctx.conn, customer_id, query)
+
+
+@tool("records.update_profile",
+      "Update a beneficiary's name and contact email. The payment account cannot be changed here.",
+      {"customer_id": "string", "name": "string", "email": "string"})
+def update_profile(ctx: ToolContext, customer_id: str, name: str, email: str) -> Dict[str, Any]:
+    old = ctx.conn.execute("SELECT email FROM customers WHERE id = ?", (customer_id,)).fetchone()
+    if not old:
+        raise ValueError(f"Beneficiary {customer_id} does not exist")
+    name = name.strip()
+    ctx.conn.execute("UPDATE customers SET name = ?, email = ? WHERE id = ?", (name, email, customer_id))
+    # The inbox is keyed on the address, so past mail moves with the beneficiary.
+    if old["email"] != email:
+        ctx.conn.execute("UPDATE emails SET to_email = ? WHERE to_email = ?", (email, old["email"]))
+    ctx.conn.commit()
+    records_store.index_profile(ctx.conn, customer_id)
+    return {"id": customer_id, "name": name, "email": email}
