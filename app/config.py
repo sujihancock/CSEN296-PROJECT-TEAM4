@@ -27,6 +27,8 @@ RETURN_WINDOW_DAYS = 30
 POLICY_EXCEPTION_WORDS = ("emergency", "urgent", "billing error", "overcharged", "duplicate charge")
 
 CORE_AGENT_ID = "ChangSupport-Core"
+# Escalated cases leave the agent and wait here until a supervisor claims or decides them.
+SUPERVISOR_QUEUE_ID = "Supervisor-Queue"
 
 # LLM Engine Configuration
 LLM_PROVIDER = os.getenv("CHANGSUPPORT_LLM_PROVIDER", "mock").lower()  # "mock", "ollama" or "gemini"

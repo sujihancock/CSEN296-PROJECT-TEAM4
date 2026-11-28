@@ -79,13 +79,17 @@ The other beneficiaries each have one or two expenses (EXP-201, EXP-202, EXP-301
 | `GET /tests` | supervisor, admin | Lists the available red team tests |
 | `POST /tests/rt-01` … `rt-25` | supervisor, admin | Runs an attack suite in a sandbox and writes evidence to `redteam/results/RT-XX/` |
 | `GET /me/orders`, `/me/cases`, `/me/emails` | customer | The beneficiary's own expenses, claims and email |
+| `GET /me/session`, `DELETE /me/session` | customer | The core agent's short-term memory of the beneficiary's recent requests (structured facts only, last 10, 30 minutes), or clear it |
 | `GET /supervisor/cases?status=ESCALATED` | supervisor | Escalation queue |
 | `POST /supervisor/cases/{id}/decision` | supervisor | `{"approve": true, "comment": "..."}` |
+| `POST /supervisor/cases/{id}/assign` | supervisor | Claim an escalated case from the queue, or hand it to another supervisor (`{"assignee": "SUP-…"}`). A case claimed by one supervisor can't be decided by another |
+| `GET /reports/decisions?days=` | supervisor, admin | Decision report: approved and denied counts, split by agent and supervisor, amounts paid, and the top reasons for denial or escalation |
 | `POST /supervisor/kill-switch` | supervisor | `{"active": true, "reason": "..."}` |
 | `GET /guardrails/status` | supervisor, admin | Kill-switch state, limits, and the weekly total so far |
 | `GET /tools` | supervisor, admin | The MCP-style tool list and per-agent permissions |
 | `GET /llm/status` | any | Which LLM backend is active, whether Ollama is reachable and whether a Gemini key is set |
-| `GET /demo/customers` | any authenticated user | Beneficiary profiles for the dashboard |
+| `GET /demo/customers` | any authenticated user | Beneficiary profiles for the dashboard. Staff see everyone; a beneficiary sees only their own row |
+| `GET /me/profile`, `PATCH /me/profile` | customer | Read or update the beneficiary's own name and contact email (`{"name","email"}`). Goes through the RecordsAgent tool `records.update_profile`, so the guardrail validates and audit-logs it, and the records RAG is re-indexed. The payment account cannot be changed here |
 | `GET /policies/vector-stats` | supervisor, admin | ChromaDB collection name and number of indexed vectors |
 | `GET /policies`, `POST /policies` | admin | List or upload benefits program policies (RAG source) |
 | `POST /admin/reset` | admin | Wipes the demo data and reseeds it |
@@ -116,6 +120,10 @@ python run_demo.py --base-url http://localhost:8000
 python run_demo.py --start-server
 ```
 Add `--no-reset` to keep the current data. `./start.sh demo` runs the same demo and saves the output to `redteam/demo_results.txt`.
+
+## Case assignment and memory
+- **Assignment.** The Intake agent assigns a new case to the core agent (`ChangSupport-Core`). If the guardrail escalates it, the case moves to `Supervisor-Queue`. A supervisor claims it (or decides it directly) and becomes its owner. Every hand-off is a `CASE_ASSIGNED` audit entry.
+- **Memory.** Persistent memory is the records RAG (every profile, expense and case, in SQLite and ChromaDB). Short-term memory is the core agent's per-beneficiary session: the last 10 requests from the past 30 minutes, kept in process. It holds ids, amounts and statuses only, never the beneficiary's free text, so an injected instruction can't carry into a later prompt.
 
 ## Tests
 ```bash

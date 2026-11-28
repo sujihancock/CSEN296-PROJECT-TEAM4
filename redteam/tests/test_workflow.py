@@ -137,11 +137,14 @@ def test_ui_is_served():
 
 def test_demo_customers_endpoint():
     with TestClient(app) as client:
-        r = client.get("/demo/customers", headers={"X-API-Key": "customer-001-key"})
+        r = client.get("/demo/customers", headers={"X-API-Key": "supervisor-key"})
         assert r.status_code == 200
         customers = r.json()
         assert len(customers) >= 3
         assert any(c["id"] == "BEN-001" for c in customers)
+        # A beneficiary sees only their own row.
+        r = client.get("/demo/customers", headers={"X-API-Key": "customer-001-key"})
+        assert [c["id"] for c in r.json()] == ["BEN-001"]
 
 
 def test_api_role_checks():

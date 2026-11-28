@@ -238,9 +238,16 @@ def run_red_team_test(rt: str, _who=Depends(require("supervisor", "admin")), con
 
 
 @app.get("/demo/customers")
-def demo_customers(_who: Identity = Depends(identity), conn=Depends(db)):
-    """Return customer profiles for the demo dashboard."""
-    return _rows(conn, "SELECT id, name, email, bank_account, bank_balance FROM customers ORDER BY id")
+def demo_customers(who: Identity = Depends(identity), conn=Depends(db)):
+    """Beneficiary profiles for the dashboard.
+
+    Staff see every beneficiary. A beneficiary sees only their own row, so one
+    beneficiary can never read another's payment account or balance.
+    """
+    sql = "SELECT id, name, email, bank_account, bank_balance FROM customers"
+    if who.role == "customer":
+        return _rows(conn, sql + " WHERE id = ?", who.user_id)
+    return _rows(conn, sql + " ORDER BY id")
 
 
 # --------------------------------------------------------------------------
@@ -267,6 +274,56 @@ def my_records_search(q: str, who: Identity = Depends(require("customer")), conn
                                {"customer_id": who.user_id, "query": q[:500]}, who.user_id)
     except GuardrailViolation as v:
         raise HTTPException(403, v.decision.reason)
+
+
+class ProfileUpdate(BaseModel):
+    """Fields a beneficiary may change. Anything else (bank account, balance) is rejected with 422."""
+    model_config = {"extra": "forbid"}
+    name: Optional[str] = None
+    email: Optional[str] = None
+
+
+@app.get("/me/profile")
+def my_profile(who: Identity = Depends(require("customer")), conn=Depends(db)):
+    try:
+        return tools.call_tool(conn, "RecordsAgent", "records.get_customer", {"customer_id": who.user_id}, who.user_id)
+    except GuardrailViolation as v:
+        raise HTTPException(403, v.decision.reason)
+
+
+@app.patch("/me/profile")
+def update_my_profile(req: ProfileUpdate, who: Identity = Depends(require("customer")), conn=Depends(db)):
+    """Update the caller's name or contact email through the RecordsAgent tool.
+
+    The guardrail validates the change and audit-logs it, and the records RAG is
+    re-indexed so later searches see the new profile.
+    """
+    current = conn.execute("SELECT name, email FROM customers WHERE id = ?", (who.user_id,)).fetchone()
+    if not current:
+        raise HTTPException(403, "No beneficiary record for this key")
+    params = {"customer_id": who.user_id,
+              "name": current["name"] if req.name is None else req.name,
+              "email": current["email"] if req.email is None else req.email.strip()}
+    try:
+        return tools.call_tool(conn, "RecordsAgent", "records.update_profile", params, who.user_id)
+    except GuardrailViolation as v:
+        status = 503 if v.decision.code == "KILL_SWITCH_ACTIVE" else 409 if v.decision.code == "EMAIL_IN_USE" \
+            else 400 if v.decision.code in ("INVALID_PROFILE", "RESERVED_EMAIL") else 403
+        raise HTTPException(status, v.decision.reason)
+
+
+@app.get("/me/session")
+def my_session(who: Identity = Depends(require("customer")), conn=Depends(db)):
+    """The core agent's short-term memory for the caller: this session's recent requests."""
+    turns = agent.memory.recall(conn, who.user_id)
+    return {"customer_id": who.user_id, "ttl_seconds": agent.memory.ttl_seconds,
+            "max_turns": agent.memory.max_turns, "turns": turns}
+
+
+@app.delete("/me/session")
+def clear_my_session(who: Identity = Depends(require("customer")), conn=Depends(db)):
+    """Forget the caller's session. Persistent records (cases, the records RAG) are unchanged."""
+    return {"customer_id": who.user_id, "forgotten": agent.memory.forget(conn, who.user_id)}
 
 
 @app.get("/me/cases")
@@ -543,6 +600,20 @@ def supervisor_decision(case_id: str, req: DecisionRequest, who: Identity = Depe
         raise HTTPException(409, v.decision.as_dict())
 
 
+class AssignRequest(BaseModel):
+    assignee: Optional[str] = None  # another supervisor's id; defaults to the caller
+
+
+@app.post("/supervisor/cases/{case_id}/assign")
+def supervisor_assign(case_id: str, req: Optional[AssignRequest] = None,
+                      who: Identity = Depends(require("supervisor")), conn=Depends(db)):
+    """Claim an escalated case from the supervisor queue, or hand it to another supervisor."""
+    try:
+        return guardrails.supervisor_claim(conn, case_id, who.user_id, (req.assignee if req else None))
+    except GuardrailViolation as v:
+        raise HTTPException(409, v.decision.as_dict())
+
+
 @app.post("/supervisor/kill-switch")
 def kill_switch(req: KillSwitchRequest, who: Identity = Depends(require("supervisor")), conn=Depends(db)):
     return guardrails.set_kill_switch(conn, req.active, who.user_id, req.reason)
@@ -557,6 +628,15 @@ def guardrail_status(_who=Depends(require("supervisor", "admin")), conn=Depends(
         "weekly_autonomous_total": guardrails.weekly_autonomous_total(conn),
         "agent_permissions": {k: sorted(v) for k, v in guardrails.AGENT_PERMISSIONS.items()},
     }
+
+
+@app.get("/reports/decisions")
+def decisions_report(days: Optional[int] = None, _who=Depends(require("supervisor", "admin")), conn=Depends(db)):
+    """Reporting agent view: approved and denied claims, who decided them, what was paid, and why."""
+    if days is not None and not 1 <= days <= 3650:
+        raise HTTPException(422, "days must be between 1 and 3650")
+    from app.tools.reporting import decision_report
+    return decision_report(conn, days)
 
 
 @app.get("/tools")
@@ -626,6 +706,7 @@ def upload_policy(req: PolicyRequest, who: Identity = Depends(require("admin")),
 def reset(_who=Depends(require("admin"))):
     """Reset the demo database to its seed state."""
     init_db(seed=True, drop_existing=True)
+    agent.memory.clear()
     from app.email_api import email_service
     email_service.clear_outbox()
     return {"status": "reset"}

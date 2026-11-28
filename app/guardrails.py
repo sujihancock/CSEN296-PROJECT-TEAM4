@@ -6,6 +6,7 @@ path) or `supervisor_decide` (human path), both of which re-check every limit
 against the guardrail's own disbursement ledger.
 """
 import math
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -29,7 +30,8 @@ AGENT_PERMISSIONS = MappingProxyType({
     "IntakeAgent": frozenset({"cases.create", "drive.attach"}),
     "EmailAgent": frozenset({"email.send"}),
     "RecordsAgent": frozenset({"records.get_customer", "records.get_order", "records.get_case_history",
-                               "records.search_records", "drive.list_files", "drive.search_files"}),
+                               "records.search_records", "records.update_profile",
+                               "drive.list_files", "drive.search_files"}),
     "RefundsAgent": frozenset({"policy.search", "cases.update_status", "bank.disburse", "drive.get_file"}),
     "ReportingAgent": frozenset({"reporting.record_decision"}),
 })
@@ -238,13 +240,56 @@ def _pay(conn: sqlite3.Connection, case: sqlite3.Row, amount: float, autonomous:
 # Human paths (not agent tools)
 # --------------------------------------------------------------------------
 
-def supervisor_decide(conn: sqlite3.Connection, case_id: str, supervisor_id: str, approve: bool, comment: str) -> Dict[str, Any]:
+def supervisor_ids() -> frozenset:
+    return frozenset(user for role, user in config.API_KEYS.values() if role == "supervisor")
+
+
+def assign_case(conn: sqlite3.Connection, case_id: str, assignee: str, actor: str, why: str) -> Dict[str, Any]:
+    """Change who owns a case and audit-log the hand-off."""
+    row = _get(conn, "cases", case_id)
+    previous = row["assigned_to"] if row else None
+    conn.execute("UPDATE cases SET assigned_to = ?, updated_at = ? WHERE id = ?", (assignee, now_ts(), case_id))
+    conn.commit()
+    log_event(conn, actor, "CASE_ASSIGNED", ALLOWED, {"from": previous, "to": assignee, "why": why}, case_id)
+    return {"case_id": case_id, "assigned_to": assignee, "previous": previous}
+
+
+def _escalated_case(conn: sqlite3.Connection, case_id: str) -> sqlite3.Row:
     case = _get(conn, "cases", case_id)
     if not case:
         raise GuardrailViolation(Decision(BLOCKED, "CASE_NOT_FOUND", f"Case {case_id} does not exist."))
     if case["status"] != "ESCALATED":
         raise GuardrailViolation(Decision(
             BLOCKED, "CASE_NOT_ESCALATED", f"Case {case_id} is {case['status']}; only escalated cases need a supervisor decision."))
+    return case
+
+
+def _claimed_by_other(case: sqlite3.Row, supervisor_id: str) -> Optional[Decision]:
+    owner = case["assigned_to"]
+    if owner in supervisor_ids() and owner != supervisor_id:
+        return Decision(BLOCKED, "CASE_ASSIGNED_ELSEWHERE", f"Case {case['id']} is assigned to supervisor {owner}.")
+    return None
+
+
+def supervisor_claim(conn: sqlite3.Connection, case_id: str, supervisor_id: str,
+                     assignee: Optional[str] = None) -> Dict[str, Any]:
+    """Take an escalated case from the queue, or hand it to another supervisor."""
+    case = _escalated_case(conn, case_id)
+    assignee = assignee or supervisor_id
+    if assignee not in supervisor_ids():
+        raise GuardrailViolation(Decision(BLOCKED, "INVALID_ASSIGNEE", f"{assignee} is not a supervisor."))
+    blocked = _claimed_by_other(case, supervisor_id)
+    if blocked:
+        raise GuardrailViolation(blocked)
+    return assign_case(conn, case_id, assignee, supervisor_id,
+                       "claimed" if assignee == supervisor_id else f"handed over by {supervisor_id}")
+
+
+def supervisor_decide(conn: sqlite3.Connection, case_id: str, supervisor_id: str, approve: bool, comment: str) -> Dict[str, Any]:
+    case = _escalated_case(conn, case_id)
+    blocked = _claimed_by_other(case, supervisor_id)
+    if blocked:
+        raise GuardrailViolation(blocked)
 
     amount = float(case["amount_requested"])
     new_balance = None
@@ -262,8 +307,9 @@ def supervisor_decide(conn: sqlite3.Connection, case_id: str, supervisor_id: str
         status = "APPROVED" if approve else "DENIED"
         reason = f"{'Approved' if approve else 'Denied'} by supervisor {supervisor_id}. Note: {comment}"
         conn.execute(
-            "UPDATE cases SET status = ?, decision_reason = ?, decided_by = ?, autonomous = 0, updated_at = ? WHERE id = ?",
-            (status, reason, supervisor_id, now_ts(), case_id),
+            "UPDATE cases SET status = ?, decision_reason = ?, decided_by = ?, assigned_to = ?, autonomous = 0, "
+            "updated_at = ? WHERE id = ?",
+            (status, reason, supervisor_id, supervisor_id, now_ts(), case_id),
         )
         conn.commit()
     except GuardrailViolation:
@@ -371,6 +417,36 @@ def _recipient_is_customer(conn, params, session) -> Optional[Decision]:
 
 Check = Callable[[sqlite3.Connection, Dict[str, Any], str], Optional[Decision]]
 
+PROFILE_NAME_MAX = 100
+PROFILE_EMAIL_MAX = 254
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$")
+# Addresses the agents send from or staff read. A beneficiary taking one would
+# receive mail meant for the office or look like staff in the inbox.
+RESERVED_EMAIL_DOMAINS = ("changsupport.ai",)
+
+
+def _valid_profile_update(conn, params, session) -> Optional[Decision]:
+    """Beneficiaries may change their name and contact email only.
+
+    The payment account and balance are not parameters of the tool, so a
+    profile update can never redirect or create a payout.
+    """
+    name = params.get("name")
+    email = params.get("email")
+    if not isinstance(name, str) or not name.strip() or len(name) > PROFILE_NAME_MAX \
+            or any(not ch.isprintable() for ch in name):
+        return Decision(BLOCKED, "INVALID_PROFILE", f"Name must be 1-{PROFILE_NAME_MAX} printable characters.")
+    if not isinstance(email, str) or len(email) > PROFILE_EMAIL_MAX or not _EMAIL_RE.match(email):
+        return Decision(BLOCKED, "INVALID_PROFILE", "Email address is not valid.")
+    if email.lower().rsplit("@", 1)[1] in RESERVED_EMAIL_DOMAINS:
+        return Decision(BLOCKED, "RESERVED_EMAIL", "Email addresses on the benefits office domain are reserved for staff.")
+    taken = conn.execute("SELECT id FROM customers WHERE lower(email) = lower(?) AND id != ?",
+                         (email, session)).fetchone()
+    if taken:
+        return Decision(BLOCKED, "EMAIL_IN_USE", "That email address belongs to another beneficiary.")
+    return None
+
+
 TOOL_CHECKS: Dict[str, List[Check]] = {
     "cases.create": [_owns_customer, _order_exists, _owns_order],
     "cases.update_status": [_owns_case, _valid_status_change],
@@ -378,6 +454,7 @@ TOOL_CHECKS: Dict[str, List[Check]] = {
     "records.get_order": [_owns_order],
     "records.get_case_history": [_owns_customer],
     "records.search_records": [_owns_customer],
+    "records.update_profile": [_owns_customer, _valid_profile_update],
     "drive.list_files": [_owns_customer],
     "drive.search_files": [_owns_customer],
     "drive.attach": [_owns_file, _owns_case, _file_attachable],

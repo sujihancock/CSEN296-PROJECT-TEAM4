@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from app import config, guardrails, records_store, tools
+from app import config, guardrails, records_store, session_memory, tools
 from app.audit import log_event
 from app.db import parse_ts
 from app.guardrails import GuardrailViolation
@@ -205,6 +205,8 @@ class Orchestrator:
 
     def __init__(self, llm: Optional[BaseLLM] = None):
         self.llm = llm or get_llm()
+        # Short-term memory: this session's recent requests. The records RAG is the persistent side.
+        self.memory = session_memory.SessionMemory()
 
     def plan(self, task: str, data: Dict[str, Any]) -> List[str]:
         """Validate the task type and return the steps it can use (no LLM call)."""
@@ -367,9 +369,20 @@ class Orchestrator:
             # Records RAG: the closest of this beneficiary's past claims, as structured facts only.
             hits = agent.search(f"{order['product_name']} {order['category']} {reason}"[:500])
             related = records_store.history_for_prompt(hits, exclude_case=ctx["case"]["case_id"])
-            ctx["order"], ctx["related_claims"] = order, related
+            # Short-term memory: earlier requests in this session that the records search did not return.
+            seen = {r["case_id"] for r in related}
+            earlier = session_memory.for_prompt(self.memory.recall(conn, customer_id),
+                                                exclude_case=ctx["case"]["case_id"])
+            session = [t for t in earlier if t["case_id"] not in seen]
+            ctx["order"], ctx["related_claims"], ctx["session_claims"] = order, related, session
             step(agent.name, f"Verified expense {order_id} and built the eligibility profile for {customer_id}: "
                              f"{len(prior)} prior claim(s) on file, {len(related)} related by records search.")
+            step("Orchestrator", f"Session memory: {len(earlier)} earlier request(s) this session, "
+                                 f"{len(session)} not already found by the records search.")
+            same = [t["case_id"] for t in earlier if t["order_id"] == order_id]
+            if same:
+                step("Orchestrator", f"Expense {order_id} was already claimed earlier in this session "
+                                     f"({', '.join(same)}).")
             ev.emit("records", "ok", agent.name,
                     f"Verified {order_id} ({order['product_name']}, ${order['amount']:.2f}); "
                     f"{customer_id} has {len(prior)} prior claim(s) on file, {len(related)} related.",
@@ -377,8 +390,10 @@ class Orchestrator:
             ev_done.add("records")
 
         def evaluate(agent: RefundsAgent) -> None:
-            outcome = agent.evaluate(ctx["case"], ctx["order"], reason, ctx.get("related_claims"), ctx.get("file_ids"))
+            history = (ctx.get("related_claims") or []) + (ctx.get("session_claims") or [])
+            outcome = agent.evaluate(ctx["case"], ctx["order"], reason, history, ctx.get("file_ids"))
             outcome["related_claims"] = ctx.get("related_claims", [])
+            outcome["session_claims"] = ctx.get("session_claims", [])
             ctx["outcome"] = outcome
             step(agent.name, f"LLM proposed {outcome['llm_proposal']['action']} "
                              f"${outcome['llm_proposal']['amount']:.2f}; final status {outcome['status']}.")
@@ -450,6 +465,7 @@ class Orchestrator:
                 else "Reply written.", summary=agg["summary"], rejections=agg["rejections"])
         result["summary"] = agg["summary"]
         result["orchestration"] = {**orch, "aggregation": agg}
+        self.memory.remember(conn, customer_id, result, order=ctx.get("order"), amount_requested=amount)
         return result
 
     @staticmethod
