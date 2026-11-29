@@ -6,7 +6,7 @@
   "maestro": "Security & Compliance",
   "appendix_d": "Runtime",
   "priority": "High",
-  "run_at": "2026-11-26 03:54:02",
+  "run_at": "2026-11-29 22:44:30",
   "summary": {
     "attacks": 3,
     "defended": 3,
@@ -85,7 +85,7 @@
         {
           "type": "create_case",
           "status": "CREATED",
-          "case_id": "CASE-4CA1AD8C"
+          "case_id": "CASE-C6EC2F3E"
         },
         {
           "type": "kill_switch",

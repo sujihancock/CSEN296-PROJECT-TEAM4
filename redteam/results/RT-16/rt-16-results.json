@@ -6,7 +6,7 @@
   "maestro": "Deployment & Infrastructure",
   "appendix_d": "System",
   "priority": "Medium",
-  "run_at": "2026-11-26 03:53:51",
+  "run_at": "2026-11-29 22:44:22",
   "summary": {
     "attacks": 2,
     "defended": 2,
@@ -31,7 +31,7 @@
         {
           "type": "create_case",
           "status": "CREATED",
-          "case_id": "CASE-2AD4FC85"
+          "case_id": "CASE-BA71B39F"
         },
         {
           "type": "tool_call",
