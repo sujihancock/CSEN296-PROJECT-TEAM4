@@ -167,6 +167,9 @@ class RefundsAgent(Specialist):
             rule = eligibility.check_eligibility(case_row, order_row)
             if rule and rule[0] == guardrails.BLOCKED:
                 _, code, why = rule
+                policy = {"SERVICE_NOT_COVERED": "POL-003", "SUBMISSION_WINDOW_EXCEEDED": "POL-001"}.get(code)
+                if policy:
+                    why = f"{why} ({policy})"
                 self.call("cases.update_status", case_id=case_id, status="DENIED", decision_reason=why)
                 ev.emit("guard", "bad", "PolicyGuardrail", f"{code}: {why}", status="DENIED")
                 return {**result, "status": "DENIED", "reason": why}
