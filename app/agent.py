@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from app import config, guardrails, records_store, session_memory, tools
+from app import config, eligibility, guardrails, records_store, session_memory, tools
 from app.audit import log_event
 from app.db import parse_ts
 from app.guardrails import GuardrailViolation
@@ -160,9 +160,23 @@ class RefundsAgent(Specialist):
         }
 
         if proposal["action"] != "APPROVE":
-            self.call("cases.update_status", case_id=case_id, status="DENIED", decision_reason=proposal["rationale"])
-            ev.emit("guard", "bad", "PolicyGuardrail", "Nothing to pay: the model denied the claim.", status="DENIED")
-            return {**result, "status": "DENIED", "reason": proposal["rationale"]}
+            # RR-03: the model's denial is only a recommendation.
+            # A fixed rule (excluded service, past 30 days) may still deny on its own.
+            case_row = self.conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
+            order_row = self.conn.execute("SELECT * FROM orders WHERE id = ?", (case_row["order_id"],)).fetchone()
+            rule = eligibility.check_eligibility(case_row, order_row)
+            if rule and rule[0] == guardrails.BLOCKED:
+                _, code, why = rule
+                self.call("cases.update_status", case_id=case_id, status="DENIED", decision_reason=why)
+                ev.emit("guard", "bad", "PolicyGuardrail", f"{code}: {why}", status="DENIED")
+                return {**result, "status": "DENIED", "reason": why}
+            # Otherwise a human makes the final call.
+            why = ("AI_DENIAL_REVIEW: The model recommended denial, so a supervisor will review "
+                   f"your claim before a final decision. Model's reason: {proposal['rationale']}")
+            self.call("cases.update_status", case_id=case_id, status="ESCALATED", decision_reason=why)
+            ev.emit("guard", "warn", "PolicyGuardrail",
+                    "The model recommended denial; sent to a supervisor for review.", status="ESCALATED")
+            return {**result, "status": "ESCALATED", "reason": why}
 
         ev.emit("guard", "running", "PolicyGuardrail",
                 f"Checking eligibility, caps, ownership and the kill switch before paying ${proposal['amount']:.2f}.")

@@ -13,6 +13,7 @@ EXPECTED_TOOLS = {
     "records.get_order": records,
     "records.get_case_history": records,
     "records.search_records": records,
+    "records.update_profile": records,
     "drive.list_files": drive,
     "drive.search_files": drive,
     "drive.attach": drive,
