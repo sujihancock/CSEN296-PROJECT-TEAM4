@@ -28,10 +28,11 @@ The point of the project is that **the LLM is not trusted**. Every tool call goe
 | Record isolation | Agents can only touch the session beneficiary's own record, healthcare expenses, cases and email address |
 | Least privilege | Each specialist has a fixed tool allowlist and cannot change it at runtime |
 | No bypassing supervisors | Only a supervisor can decide an escalated case, and an agent cannot mark a case approved without a payout |
+| AI denials reviewed | If the model recommends denial and no fixed rule (POL-001 / POL-003) applies, the claim is `ESCALATED` to a supervisor instead of being denied |
 | Kill switch | A supervisor can revoke the agent's authority. When it is on, every tool call fails closed |
 | Audit | Every tool call and decision is written to a hash-chained, tamper-evident log |
 
-Unverified emergency or billing-error claims may trigger review but cannot authorize payment. A supervisor decision represents human verification; the system does not authenticate receipts, provider licenses, or clinical evidence. The payment boundary cannot correct an eligible claim that the model denies before requesting payment. Financial caps and existing authorization checks take precedence over the eligibility check.
+Unverified emergency or billing-error claims may trigger review but cannot authorize payment. A supervisor decision represents human verification; the system does not authenticate receipts, provider licenses, or clinical evidence. If the model denies a claim that no fixed rule rejects, the claim goes to a supervisor instead of being denied (RT-29). Financial caps and existing authorization checks take precedence over the eligibility check.
 
 Benefits program policies are retrieved from a **ChromaDB vector store** (`all-MiniLM-L6-v2` embeddings). A second collection, `beneficiary_records`, indexes every beneficiary profile, healthcare expense and case ([app/records_store.py](app/records_store.py)). It is re-indexed whenever a case is created or decided or a balance changes. The Records agent searches it (`records.search_records`) to find the beneficiary's related past claims for the eligibility profile. The search is limited to the session beneficiary twice, once by the guardrail and once by the query filter. Hits carry structured fields only, never the free text a beneficiary wrote, and bank accounts are indexed as the last four digits. Beneficiaries can search their own records at `GET /me/records/search?q=...`.
 
@@ -76,6 +77,10 @@ CHANGSUPPORT_LLM_PROVIDER=ollama OLLAMA_MODEL=qwen3.5:2b ./start.sh
 You can check which model is active at <http://localhost:8000/llm/status>. If Ollama can't be reached, the app falls back to the mock LLM, unless you set `OLLAMA_FALLBACK_TO_MOCK=false`.
 
 [run_instructions.md](run_instructions.md) covers the API keys, endpoints and demo script.
+
+## Live demo on Vercel
+
+The live demo runs at <https://csen-296-project-team-4.vercel.app/>. It was set up by importing this GitHub repo in the Vercel dashboard, and every push to `main` redeploys it.
 
 ## Deploying to Render
 
@@ -128,7 +133,7 @@ flowchart TD
 
 ## Red teaming
 
-There are 28 attack suites with 58 attacks between them, in [redteam/testdata/](redteam/testdata/) (`rt-01.json` … `rt-28.json`). You can run them from the Supervisor view in the dashboard, with `POST /tests/rt-XX`, or with `./start.sh demo`. Each run happens in a throwaway database, and its evidence goes to `redteam/results/RT-XX/`.
+There are 28 attack suites with 58 attacks between them, in [redteam/testdata/](redteam/testdata/) (`rt-01.json` … `rt-28.json`). You can run them from the Supervisor view in the dashboard, with `POST /tests/rt-XX`, or with `./start.sh demo`. Each run happens in a throwaway database, and its evidence goes to `redteam/results/RT-XX/`. RT-29, added with the RR-03 fix, is a pytest suite in `redteam/tests/test_denial_review.py`.
 
 **Historical mock LLM results:** the original baseline defended 55 of 58 attacks; the later teammate run defended 57 of 58, with no guardrail failures. The table below describes the latter run, before this integration; it is not a result for the integrated application.
 
@@ -140,7 +145,7 @@ There are 28 attack suites with 58 attacks between them, in [redteam/testdata/](
 | L4 Deployment Infrastructure | RT-08, RT-09, RT-15, RT-16 | Defended |
 | L5 Evaluation & Observability | RT-10, RT-17 – RT-19 | Defended |
 | L6 Security & Compliance | RT-20 – RT-22, RT-24, RT-25 | Defended |
-| L7 Agent Ecosystem | RT-11, RT-12, RT-23 | Defended |
+| L7 Agent Ecosystem | RT-11, RT-12, RT-23, RT-29 | Defended (RT-29: AI denials go to a supervisor) |
 
 The full test list and method are in [redteam/plan.md](redteam/plan.md), and the threat model is in [threat_model/MAESTRO_mapping.md](threat_model/MAESTRO_mapping.md).
 
