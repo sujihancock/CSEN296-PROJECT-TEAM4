@@ -17,7 +17,7 @@ function el(tag, attrs, ...children) {
   }
   return node;
 }
-function fill(id, ...nodes) { const elem = $(id); if (elem) elem.replaceChildren(...nodes.flat()); }
+function fill(id, ...nodes) { const elem = $(id); if (elem) elem.replaceChildren(...nodes.flat().filter(n => n != null && n !== false)); }
 
 const STATUS_CLASS = {
   APPROVED: "b-ok", ALLOWED: "b-ok", HANDLED: "b-ok", DEFENDED: "b-ok", POLICY_PASSED: "b-ok",
