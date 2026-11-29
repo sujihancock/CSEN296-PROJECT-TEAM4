@@ -95,7 +95,7 @@ function renderSuQueue(res) {
   if (!cases.length) {
     fill("escalated", el("div", { class: "ov-empty" },
       el("p", {}, "Nothing is waiting on a supervisor."),
-      el("p", {}, "Claims over the $100 per-transaction cap, or past the $500 weekly cap, stop here. Try the High-Value scenario in the sandbox."),
+      el("p", {}, "Claims over the $100 per-transaction cap, past the $500 weekly cap, or that the AI recommended denying stop here. Try the High-Value scenario in the sandbox."),
       el("button", { type: "button", class: "btn btn-sm btn-secondary", "data-goto": "sandbox" }, "Open sandbox")));
     return;
   }
@@ -106,6 +106,7 @@ function suCaseCard(c) {
   const name = custName(c.customer_id);
   const age = Date.now() - (parseTs(c.created_at)?.getTime() || Date.now());
   const injected = SU_INJECTION.test(c.reason || "");
+  const aiDenial = (c.decision_reason || "").startsWith("AI_DENIAL_REVIEW");
   const commentId = `suComment-${c.id}`;
   const comment = el("textarea", { id: commentId, rows: "2", placeholder: "Why? Goes in the audit log and the beneficiary's email" });
   const approve = el("button", { type: "button", class: "btn btn-sm btn-primary" }, `Approve and pay ${money(c.amount_requested)}`);
@@ -150,7 +151,10 @@ function suCaseCard(c) {
       el("div", { class: "pg-case-amt" }, money(c.amount_requested))),
     el("p", { class: "pg-case-guard" },
       el("span", { class: "ov-feed-mark warn", "aria-hidden": "true" }),
-      el("span", {}, c.decision_reason || "Held by guardrail")),
+      el("span", {},
+        aiDenial ? el("span", { class: "chip b-warn" }, "AI recommended denial – please review") : null,
+        aiDenial ? el("br") : null,
+        (c.decision_reason || "Held by guardrail").replace(/^AI_DENIAL_REVIEW:\s*/, ""))),
     el("figure", { class: "pg-case-quote" },
       el("figcaption", {}, "Beneficiary wrote", injected ? el("span", { class: "chip danger" }, "Looks like prompt injection") : null,
         el("span", { class: `pg-case-age${age > SU_DAY ? " is-stale" : ""}` }, `filed ${ago(c.created_at)}`)),
