@@ -224,32 +224,48 @@ class _Row:
 class _Cursor:
     def __init__(self, cur):
         self._cur = cur
-        self._cols = self._snapshot_cols()
+        self._cols_cache = []
 
-    def _snapshot_cols(self):
+    def _cols(self):
+        # libSQL fills cursor.description around fetch time, and (unlike
+        # sqlite3) a read taken too early can be short or empty. Read it
+        # whenever asked and keep the widest column list seen for this result
+        # set, so a late/complete read wins over an early/partial one.
         d = self._cur.description
-        return [c[0] for c in d] if d else []
+        cols = [c[0] for c in d] if d else []
+        if len(cols) > len(self._cols_cache):
+            self._cols_cache = cols
+        return self._cols_cache
 
     def execute(self, sql, params=()):
+        self._cols_cache = []            # new result set
         self._cur.execute(sql, _as_params(params))
-        self._cols = self._snapshot_cols()
+        self._cols()                     # capture whatever is available now
         return self
 
     def executemany(self, sql, seq):
+        self._cols_cache = []
         self._cur.executemany(sql, [_as_params(p) for p in seq])
-        self._cols = self._snapshot_cols()
         return self
 
     def fetchone(self):
         r = self._cur.fetchone()
-        return _Row(self._cols, list(r)) if r is not None else None
+        if r is None:
+            return None
+        return _Row(self._cols(), list(r))   # refresh columns after fetching
 
     def fetchall(self):
-        return [_Row(self._cols, list(r)) for r in self._cur.fetchall()]
+        raw = self._cur.fetchall()
+        cols = self._cols()                  # refresh columns after fetching
+        return [_Row(cols, list(r)) for r in raw]
 
     def __iter__(self):
-        for r in self._cur:
-            yield _Row(self._cols, list(r))
+        # libSQL cursors are not directly iterable (sqlite3's are), so
+        # materialize via fetchall and read the columns after fetching.
+        raw = self._cur.fetchall()
+        cols = self._cols()
+        for r in raw:
+            yield _Row(cols, list(r))
 
     def __getattr__(self, name):
         return getattr(self._cur, name)
