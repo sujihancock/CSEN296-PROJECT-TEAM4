@@ -7,6 +7,7 @@ Storage backend:
   persists across serverless cold starts rather than resetting.
 """
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Optional
@@ -184,17 +185,37 @@ def parse_ts(value: str) -> datetime:
 # like sqlite3 so the rest of the app is unchanged.
 #
 # Two differences from sqlite3 that these wrappers paper over:
-#  1. sqlite3 accepts a list of bind parameters; libSQL requires a tuple (a dict
-#     is still passed through for :named parameters). _as_params() coerces lists.
+#  1. sqlite3 accepts a list or a dict of bind parameters; libSQL only accepts a
+#     tuple. _bind() coerces lists, and rewrites :named placeholders to ? with
+#     the dict's values in matching order.
 #  2. The column names must be read from cursor.description right after execute()
 #     and cached — reading them lazily at fetch time returned the wrong (and
 #     sometimes partial) column list, which broke row["col"] lookups.
-def _as_params(params):
+# A quoted string/identifier (left untouched) or a :name placeholder.
+_NAMED = re.compile(r"('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")|(?<!:):([A-Za-z_]\w*)")
+
+
+def _bind(sql, params):
     if params is None:
-        return ()
+        return sql, ()
+    if isinstance(params, dict):
+        order = []
+
+        def sub(m):
+            if m.group(1):
+                return m.group(1)
+            order.append(m.group(2))
+            return "?"
+        sql = _NAMED.sub(sub, sql)
+        return sql, tuple(params[k] for k in order)
     if isinstance(params, list):
-        return tuple(params)
-    return params
+        return sql, tuple(params)
+    return sql, params
+
+
+def _bind_many(sql, seq):
+    bound = [_bind(sql, p) for p in seq]
+    return (bound[0][0] if bound else sql), [b[1] for b in bound]
 
 
 class _Row:
@@ -239,13 +260,13 @@ class _Cursor:
 
     def execute(self, sql, params=()):
         self._cols_cache = []            # new result set
-        self._cur.execute(sql, _as_params(params))
+        self._cur.execute(*_bind(sql, params))
         self._cols()                     # capture whatever is available now
         return self
 
     def executemany(self, sql, seq):
         self._cols_cache = []
-        self._cur.executemany(sql, [_as_params(p) for p in seq])
+        self._cur.executemany(*_bind_many(sql, seq))
         return self
 
     def fetchone(self):
@@ -276,10 +297,10 @@ class _Conn:
         self._conn = conn
 
     def execute(self, sql, params=()):
-        return _Cursor(self._conn.execute(sql, _as_params(params)))
+        return _Cursor(self._conn.execute(*_bind(sql, params)))
 
     def executemany(self, sql, seq):
-        self._conn.executemany(sql, [_as_params(p) for p in seq])
+        self._conn.executemany(*_bind_many(sql, seq))
         return self
 
     def executescript(self, script):
