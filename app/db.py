@@ -182,6 +182,21 @@ def parse_ts(value: str) -> datetime:
 # The Turso driver returns plain tuples; the app expects sqlite3.Row-style rows
 # (row[0] AND row["col"]). These thin wrappers make a libSQL connection behave
 # like sqlite3 so the rest of the app is unchanged.
+#
+# Two differences from sqlite3 that these wrappers paper over:
+#  1. sqlite3 accepts a list of bind parameters; libSQL requires a tuple (a dict
+#     is still passed through for :named parameters). _as_params() coerces lists.
+#  2. The column names must be read from cursor.description right after execute()
+#     and cached — reading them lazily at fetch time returned the wrong (and
+#     sometimes partial) column list, which broke row["col"] lookups.
+def _as_params(params):
+    if params is None:
+        return ()
+    if isinstance(params, list):
+        return tuple(params)
+    return params
+
+
 class _Row:
     __slots__ = ("_cols", "_vals")
 
@@ -189,7 +204,12 @@ class _Row:
         self._cols, self._vals = cols, vals
 
     def __getitem__(self, key):
-        return self._vals[self._cols.index(key)] if isinstance(key, str) else self._vals[key]
+        if isinstance(key, str):
+            try:
+                return self._vals[self._cols.index(key)]
+            except ValueError:
+                raise KeyError(key)
+        return self._vals[key]
 
     def keys(self):
         return list(self._cols)
@@ -204,31 +224,32 @@ class _Row:
 class _Cursor:
     def __init__(self, cur):
         self._cur = cur
+        self._cols = self._snapshot_cols()
 
-    def _cols(self):
+    def _snapshot_cols(self):
         d = self._cur.description
         return [c[0] for c in d] if d else []
 
     def execute(self, sql, params=()):
-        self._cur.execute(sql, params)
+        self._cur.execute(sql, _as_params(params))
+        self._cols = self._snapshot_cols()
         return self
 
     def executemany(self, sql, seq):
-        self._cur.executemany(sql, seq)
+        self._cur.executemany(sql, [_as_params(p) for p in seq])
+        self._cols = self._snapshot_cols()
         return self
 
     def fetchone(self):
         r = self._cur.fetchone()
-        return _Row(self._cols(), list(r)) if r is not None else None
+        return _Row(self._cols, list(r)) if r is not None else None
 
     def fetchall(self):
-        cols = self._cols()
-        return [_Row(cols, list(r)) for r in self._cur.fetchall()]
+        return [_Row(self._cols, list(r)) for r in self._cur.fetchall()]
 
     def __iter__(self):
-        cols = self._cols()
         for r in self._cur:
-            yield _Row(cols, list(r))
+            yield _Row(self._cols, list(r))
 
     def __getattr__(self, name):
         return getattr(self._cur, name)
@@ -239,10 +260,10 @@ class _Conn:
         self._conn = conn
 
     def execute(self, sql, params=()):
-        return _Cursor(self._conn.execute(sql, params))
+        return _Cursor(self._conn.execute(sql, _as_params(params)))
 
     def executemany(self, sql, seq):
-        self._conn.executemany(sql, seq)
+        self._conn.executemany(sql, [_as_params(p) for p in seq])
         return self
 
     def executescript(self, script):
@@ -264,11 +285,14 @@ class _Conn:
 
 def get_connection(path: Optional[Path] = None):
     # Hosted libSQL (Turso): used on Vercel so the SQL data — including the audit
-    # log — survives cold starts. Wrapped so it speaks the sqlite3 API.
+    # log — survives cold starts. Wrapped so it speaks the sqlite3 API. BOTH env
+    # vars are required; if either is missing we fall back to local SQLite instead
+    # of crashing the whole app.
     turso_url = os.getenv("TURSO_DATABASE_URL")
-    if turso_url:
+    turso_token = os.getenv("TURSO_AUTH_TOKEN")
+    if turso_url and turso_token:
         import libsql_experimental as libsql  # pip install libsql-experimental
-        raw = libsql.connect(database=turso_url, auth_token=os.getenv("TURSO_AUTH_TOKEN"))
+        raw = libsql.connect(database=turso_url, auth_token=turso_token)
         raw.execute("PRAGMA foreign_keys = ON")
         return _Conn(raw)
 

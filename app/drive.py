@@ -22,6 +22,7 @@ withholding is audit-logged. The screen is pattern based, so a paraphrase can
 get past it. Payment rules never depend on it: the guardrail still applies.
 """
 import hashlib
+import os
 import re
 import shutil
 import sqlite3
@@ -29,7 +30,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from app import records_store
+from app import config, records_store
 from app.audit import log_event
 from app.db import now_ts
 
@@ -64,6 +65,10 @@ class DriveError(Exception):
 
 def drive_dir(conn: sqlite3.Connection) -> Path:
     """The drive folder that belongs to this connection's database."""
+    # Hosted libSQL (Turso): the path PRAGMA reports isn't a writable local
+    # location, so keep uploaded bytes under the configured writable directory.
+    if os.getenv("TURSO_DATABASE_URL"):
+        return config.WRITABLE_DIR / "drive"
     for row in conn.execute("PRAGMA database_list").fetchall():
         if row[1] == "main" and row[2]:
             return Path(row[2]).resolve().parent / "drive"

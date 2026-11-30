@@ -20,6 +20,11 @@ def _tokens(text: str) -> set:
 
 
 def get_store_for_conn(conn: sqlite3.Connection) -> PolicyVectorStore:
+    # On hosted libSQL (Turso) there is one logical database, and PRAGMA
+    # database_list reports a non-writable local path (e.g. under /data on
+    # Vercel). Use the default, writable index rather than namespacing by it.
+    if os.getenv("TURSO_DATABASE_URL"):
+        return get_vector_store()
     for row in conn.execute('PRAGMA database_list').fetchall():
         if row[1] == 'main' and row[2]:
             db_path = Path(row[2]).resolve()

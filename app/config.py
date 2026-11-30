@@ -9,8 +9,17 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
+
+# On Vercel the deployment directory (/var/task) is read-only; only /tmp is
+# writable. The SQL data lives in Turso (see app/db.py), so the only things that
+# still need a writable directory are rebuildable artifacts: the Chroma vector
+# index and the mock drive's file bytes. Put those under /tmp there. Local and
+# Render (persistent disk) keep them next to the app data as before.
+ON_HOSTED_DB = bool(os.getenv("VERCEL") or os.getenv("TURSO_DATABASE_URL"))
+WRITABLE_DIR = Path("/tmp/changsupport") if ON_HOSTED_DB else DATA_DIR
+
 DB_PATH = Path(os.getenv("CHANGSUPPORT_DB", str(DATA_DIR / "changsupport.db")))
-CHROMA_PERSIST_DIR = Path(os.getenv("CHANGSUPPORT_CHROMA_DIR", str(DATA_DIR / "chroma")))
+CHROMA_PERSIST_DIR = Path(os.getenv("CHANGSUPPORT_CHROMA_DIR", str(WRITABLE_DIR / "chroma")))
 CHROMA_COLLECTION_NAME = "refund_policies"
 VECTOR_SEARCH_TOP_K = 2
 
