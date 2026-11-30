@@ -167,3 +167,28 @@ def test_api_role_checks():
         assert client.post("/supervisor/kill-switch", headers=cust, json={"active": True}).status_code == 403
         assert client.post("/policies", headers=cust, json={"id": "X", "title": "x", "content": "x"}).status_code == 403
         assert client.get("/logs", headers=cust).status_code == 403
+
+
+def test_admin_reset_preserves_audit_logs_and_chain():
+    with TestClient(app) as client:
+        cust = {"X-API-Key": "customer-001-key"}
+        sup = {"X-API-Key": "supervisor-key"}
+        admin = {"X-API-Key": "admin-key"}
+
+        r = client.post("/tasks", headers=cust, json={"task": "refund_request",
+                        "data": {"order_id": "EXP-101", "amount": 45, "reason": "Urgent care visit copay"}})
+        assert r.status_code == 200
+        case_id = r.json()["result"]["case_id"]
+        before_logs = client.get("/logs", headers=sup).json()
+        assert len(before_logs) > 0
+
+        reset_res = client.post("/admin/reset", headers=admin)
+        assert reset_res.status_code == 200
+        assert client.get("/me/cases", headers=cust).json() == []
+
+        after_logs = client.get("/logs", headers=sup).json()
+        assert [e["hash"] for e in after_logs[:len(before_logs)]] == [e["hash"] for e in before_logs]
+        assert any(e["case_id"] == case_id for e in after_logs)
+        assert after_logs[-1]["action"] == "DEMO_RESET"
+        assert after_logs[-1]["actor"] == "ADMIN-001"
+        assert client.get("/logs/verify", headers=sup).json()["valid"] is True

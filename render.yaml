@@ -4,11 +4,19 @@ services:
   - type: web
     name: changsupport-ai
     runtime: docker
-    plan: starter            # $7/mo, 512 MB RAM, no sleeping. Use "free" to try it first.
+    plan: starter            # $7/mo, 512 MB RAM, no sleeping, supports persistent disk.
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     autoDeploy: true
+    disk:
+      name: changsupport-data
+      mountPath: /srv/data
+      sizeGB: 1
     envVars:
+      - key: CHANGSUPPORT_DB
+        value: /srv/data/changsupport.db
+      - key: CHANGSUPPORT_CHROMA_DIR
+        value: /srv/data/chroma
       # mock = no API key needed and no cost. Set to "gemini" and add GEMINI_API_KEY to use Gemma.
       - key: CHANGSUPPORT_LLM_PROVIDER
         value: mock

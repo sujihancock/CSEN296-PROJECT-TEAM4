@@ -741,10 +741,11 @@ def review_policy(policy_id: str, version: int, req: PolicyReviewRequest,
 
 
 @app.post("/admin/reset")
-def reset(_who=Depends(require("admin"))):
-    """Reset the demo database to its seed state."""
-    init_db(seed=True, drop_existing=True)
+def reset(who: Identity = Depends(require("admin")), conn=Depends(db)):
+    """Reset the demo database to its seed state while preserving the audit trail."""
+    init_db(seed=True, drop_existing=True, preserve_audit=True)
     agent.memory.clear()
     from app.email_api import email_service
     email_service.clear_outbox()
+    audit.log_event(conn, who.user_id, "DEMO_RESET", "INFO", {"preserved_audit_logs": True})
     return {"status": "reset"}

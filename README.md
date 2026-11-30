@@ -90,7 +90,7 @@ The repo includes a [Dockerfile](Dockerfile) and a Render Blueprint ([render.yam
 2. Render reads `render.yaml` and creates the `changsupport-ai` web service (Starter plan, $7/month). Leave `GEMINI_API_KEY` empty to run on the mock LLM, or paste a key and set `CHANGSUPPORT_LLM_PROVIDER=gemini` to use Gemma.
 3. Every push to `main` redeploys.
 
-The demo database and policy store are re-seeded on every deploy or restart, and nothing persists between them. The demo API keys in `app/config.py` are public, so anyone with the URL can act as a supervisor or admin.
+On Render, `render.yaml` mounts a persistent disk at `/srv/data` (`CHANGSUPPORT_DB` and `CHANGSUPPORT_CHROMA_DIR`) so the database, audit log, and policy store survive deploys and restarts (the Vercel deployment uses an ephemeral filesystem and re-seeds on cold starts). Resetting demo data restores seed tables while preserving the append-only audit log. The demo API keys in `app/config.py` are public, so anyone with the URL can act as a supervisor or admin.
 
 ## Architecture
 

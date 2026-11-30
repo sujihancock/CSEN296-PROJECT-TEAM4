@@ -196,7 +196,7 @@ async function loadHealth() {
 
 // Returns true when the reset ran (the user can cancel the confirm).
 async function resetDemoData(keyOverride) {
-  if (!confirm("Reset all demo data? Beneficiaries, expenses, cases, emails, policies, the vector collection and the audit log return to their seed state.")) return false;
+  if (!confirm("Reset all demo data? Beneficiaries, expenses, cases, emails, policies, and the vector collection return to their seed state. The append-only audit log is preserved and this reset is recorded.")) return false;
   await api("POST", "/admin/reset", null, keyOverride || "admin-key");
   toast("Demo data reset to its seed state.");
   await loadHealth();

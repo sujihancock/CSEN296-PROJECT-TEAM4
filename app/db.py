@@ -180,11 +180,14 @@ def get_connection(path: Optional[Path] = None) -> sqlite3.Connection:
     return conn
 
 
-def init_db(seed: bool = True, drop_existing: bool = False, path: Optional[Path] = None) -> None:
+def init_db(seed: bool = True, drop_existing: bool = False, path: Optional[Path] = None,
+            preserve_audit: bool = False) -> None:
     conn = get_connection(path)
     try:
         if drop_existing:
             for table in TABLES:
+                if preserve_audit and table == "audit_logs":
+                    continue
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
             try:
                 from app.retriever import get_store_for_conn
