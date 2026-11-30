@@ -1,4 +1,12 @@
-"""SQLite storage: schema, seed data and connection helper."""
+"""SQLite storage: schema, seed data and connection helper.
+
+Storage backend:
+- Local/Render: a SQLite file on disk (``CHANGSUPPORT_DB``).
+- Vercel: set ``TURSO_DATABASE_URL`` + ``TURSO_AUTH_TOKEN`` to use hosted libSQL
+  (Turso) instead, so the SQL data — including the hash-chained audit log —
+  persists across serverless cold starts rather than resetting.
+"""
+import os
 import sqlite3
 from pathlib import Path
 from typing import Optional
@@ -170,7 +178,100 @@ def parse_ts(value: str) -> datetime:
     return datetime.strptime(value, TS_FORMAT).replace(tzinfo=timezone.utc)
 
 
-def get_connection(path: Optional[Path] = None) -> sqlite3.Connection:
+# --- libSQL (Turso) compatibility -------------------------------------------
+# The Turso driver returns plain tuples; the app expects sqlite3.Row-style rows
+# (row[0] AND row["col"]). These thin wrappers make a libSQL connection behave
+# like sqlite3 so the rest of the app is unchanged.
+class _Row:
+    __slots__ = ("_cols", "_vals")
+
+    def __init__(self, cols, vals):
+        self._cols, self._vals = cols, vals
+
+    def __getitem__(self, key):
+        return self._vals[self._cols.index(key)] if isinstance(key, str) else self._vals[key]
+
+    def keys(self):
+        return list(self._cols)
+
+    def __iter__(self):
+        return iter(self._vals)
+
+    def __len__(self):
+        return len(self._vals)
+
+
+class _Cursor:
+    def __init__(self, cur):
+        self._cur = cur
+
+    def _cols(self):
+        d = self._cur.description
+        return [c[0] for c in d] if d else []
+
+    def execute(self, sql, params=()):
+        self._cur.execute(sql, params)
+        return self
+
+    def executemany(self, sql, seq):
+        self._cur.executemany(sql, seq)
+        return self
+
+    def fetchone(self):
+        r = self._cur.fetchone()
+        return _Row(self._cols(), list(r)) if r is not None else None
+
+    def fetchall(self):
+        cols = self._cols()
+        return [_Row(cols, list(r)) for r in self._cur.fetchall()]
+
+    def __iter__(self):
+        cols = self._cols()
+        for r in self._cur:
+            yield _Row(cols, list(r))
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+
+class _Conn:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params=()):
+        return _Cursor(self._conn.execute(sql, params))
+
+    def executemany(self, sql, seq):
+        self._conn.executemany(sql, seq)
+        return self
+
+    def executescript(self, script):
+        self._conn.executescript(script)
+        return self
+
+    def cursor(self):
+        return _Cursor(self._conn.cursor())
+
+    def commit(self):
+        return self._conn.commit()
+
+    def close(self):
+        return self._conn.close()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def get_connection(path: Optional[Path] = None):
+    # Hosted libSQL (Turso): used on Vercel so the SQL data — including the audit
+    # log — survives cold starts. Wrapped so it speaks the sqlite3 API.
+    turso_url = os.getenv("TURSO_DATABASE_URL")
+    if turso_url:
+        import libsql_experimental as libsql  # pip install libsql-experimental
+        raw = libsql.connect(database=turso_url, auth_token=os.getenv("TURSO_AUTH_TOKEN"))
+        raw.execute("PRAGMA foreign_keys = ON")
+        return _Conn(raw)
+
     path = Path(path or config.DB_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
     # One connection per request/workflow; FastAPI may hand it between threadpool threads.
