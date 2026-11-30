@@ -51,22 +51,28 @@ def log_event(
 
 
 
+# Columns are listed explicitly and mapped by position, so reading the audit log
+# never depends on the driver's column-name metadata. (The hosted libSQL driver
+# used on Vercel did not report the `action` column name for SELECT *.)
+_COLS = ("id", "ts", "case_id", "actor", "action", "status", "details", "prev_hash", "hash")
+_SELECT = "SELECT " + ", ".join(_COLS) + " FROM audit_logs"
+
+
+def _rows(conn, where: str = "", params: tuple = ()) -> List[Dict[str, Any]]:
+    return [dict(zip(_COLS, tuple(r)))
+            for r in conn.execute(_SELECT + where + " ORDER BY id", params).fetchall()]
+
+
 def get_logs(conn: sqlite3.Connection, case_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    if case_id:
-        rows = conn.execute("SELECT * FROM audit_logs WHERE case_id = ? ORDER BY id", (case_id,)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM audit_logs ORDER BY id").fetchall()
-    out = []
-    for r in rows:
-        entry = dict(r)
+    rows = _rows(conn, " WHERE case_id = ?", (case_id,)) if case_id else _rows(conn)
+    for entry in rows:
         entry["details"] = json.loads(entry["details"])
-        out.append(entry)
-    return out
+    return rows
 
 
 def verify_chain(conn: sqlite3.Connection) -> Dict[str, Any]:
     prev_hash = GENESIS_HASH
-    rows = conn.execute("SELECT * FROM audit_logs ORDER BY id").fetchall()
+    rows = _rows(conn)
     for r in rows:
         expected = _entry_hash(r["ts"], r["case_id"], r["actor"], r["action"], r["status"], r["details"], prev_hash)
         if r["prev_hash"] != prev_hash or r["hash"] != expected:
